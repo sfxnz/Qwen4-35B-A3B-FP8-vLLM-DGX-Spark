@@ -5,7 +5,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-IMAGE="${IMAGE:-qwen4-35b-a3b-fp8-vllm-1x-spark:b0}"
+IMAGE="${IMAGE:-qwen4-35b-a3b-fp8-vllm-1x-spark:t2}"
 CONTAINER_NAME="${CONTAINER_NAME:-qwen4-vllm}"
 PORT="${PORT:-8000}"
 HOST="${HOST:-0.0.0.0}"
@@ -14,10 +14,11 @@ MODEL="${MODEL:-Qwen/Qwen4-35B-A3B-FP8}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-Qwen/Qwen4-35B-A3B-FP8}"
 HF_HOME_HOST="${HF_HOME_HOST:-$HOME/.cache/huggingface}"
 
-# Speculative decoding mode: none | dflash2 | mtp
-SPEC_MODE="${SPEC_MODE:-none}"
-DRAFT_MODEL="${DRAFT_MODEL:-RadixArk/Qwen4-35B-A3B-Dflash2}"
-NUM_SPEC_TOKENS="${NUM_SPEC_TOKENS:-7}"
+# Speculative decoding mode: mtp (100% Apache-2.0 built-in default) | none | dflash2 (opt-in)
+# Note: SPEC_MODE=dflash2 requires passing an explicit DRAFT_MODEL.
+SPEC_MODE="${SPEC_MODE:-mtp}"
+DRAFT_MODEL="${DRAFT_MODEL:-}"
+NUM_SPEC_TOKENS="${NUM_SPEC_TOKENS:-1}"
 DRAFT_KV_DTYPE="${DRAFT_KV_DTYPE:-bfloat16}"
 DRAFT_LM_HEAD_QUANT="${DRAFT_LM_HEAD_QUANT:-}"
 DRAFT_QUANT="${DRAFT_QUANT:-}"
@@ -31,31 +32,35 @@ KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-fp8}"
 INDEXER_KV_DTYPE="${INDEXER_KV_DTYPE:-fp8}"
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.75}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-auto}"
-MOE_BACKEND="${MOE_BACKEND:-auto}"
-ENGRAM_CONFIG="${ENGRAM_CONFIG:-}"
+MOE_BACKEND="${MOE_BACKEND:-triton}"
+ENGRAM_CONFIG="${ENGRAM_CONFIG:-{\"disk_offload\": true}}"
 LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY:-0}"
+SKIP_MM_PROFILING="${SKIP_MM_PROFILING:-1}"
 DISABLE_FI_AUTOTUNE="${DISABLE_FI_AUTOTUNE:-1}"
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"
 ENABLE_TOOL_CALLING="${ENABLE_TOOL_CALLING:-1}"
 ENABLE_REASONING="${ENABLE_REASONING:-1}"
 QUANTIZATION_CONFIG="${QUANTIZATION_CONFIG:-}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-}"
-MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-}"
-MAMBA_SSM_CACHE_DTYPE="${MAMBA_SSM_CACHE_DTYPE:-}"
-COMPILATION_CONFIG="${COMPILATION_CONFIG:-}"
+MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
+MAMBA_SSM_CACHE_DTYPE="${MAMBA_SSM_CACHE_DTYPE:-float16}"
+COMPILATION_CONFIG="${COMPILATION_CONFIG:-{\"cudagraph_mode\":\"FULL_AND_PIECEWISE\",\"prefill_cudagraph_capture_token_sizes\":[1,2,4,8,16,32,64,128,256],\"decode_cudagraph_capture_request_sizes\":[1,2,4,8,16]}}"
 EXTRA_VLLM_ARGS="${EXTRA_VLLM_ARGS:-}"
 EXTRA_DOCKER_ENV="${EXTRA_DOCKER_ENV:-}"
 
-# Opt-in Tier 1 / Tier 2 runtime hooks (all default OFF for clean A/B control)
-QWEN4_PLE_AIO="${QWEN4_PLE_AIO:-0}"
+# Qualified Tier 1 / Tier 2 runtime hooks (set to 0 / empty to disable for A/B)
+QWEN4_PLE_AIO="${QWEN4_PLE_AIO:-1}"
+QWEN4_PLE_AIO_ASYNC="${QWEN4_PLE_AIO_ASYNC:-1}"
+QWEN4_PLE_AIO_ASYNC_MIN_TOKENS="${QWEN4_PLE_AIO_ASYNC_MIN_TOKENS:-257}"
 QWEN4_PLE_AIO_THREADS="${QWEN4_PLE_AIO_THREADS:-4}"
 QWEN4_PLE_AIO_QD="${QWEN4_PLE_AIO_QD:-64}"
-QWEN4_ODIRECT_LOAD="${QWEN4_ODIRECT_LOAD:-0}"
+QWEN4_CUTEDSL_DISK_CACHE="${QWEN4_CUTEDSL_DISK_CACHE:-1}"
+QWEN4_ODIRECT_LOAD="${QWEN4_ODIRECT_LOAD:-1}"
 QWEN4_STARTUP_ZYGOTE="${QWEN4_STARTUP_ZYGOTE:-0}"
-QWEN4_T22_PREFILL_MOE="${QWEN4_T22_PREFILL_MOE:-0}"
+QWEN4_T22_PREFILL_MOE="${QWEN4_T22_PREFILL_MOE:-1}"
 QWEN4_T22_MIN_M="${QWEN4_T22_MIN_M:-256}"
 QWEN4_T22_BM_MODE="${QWEN4_T22_BM_MODE:-0}"
-QWEN4_T21_HYBRID_DENSE="${QWEN4_T21_HYBRID_DENSE:-}"
+QWEN4_T21_HYBRID_DENSE="${QWEN4_T21_HYBRID_DENSE:-lm_head,shared_expert,gdn,qsa}"
 QWEN4_T21_SMALL_M_MAX="${QWEN4_T21_SMALL_M_MAX:-4}"
 QWEN4_T21_PREFILL_MIN_M="${QWEN4_T21_PREFILL_MIN_M:-128}"
 QWEN4_T21_LM_HEAD_W8A16_MAX_M="${QWEN4_T21_LM_HEAD_W8A16_MAX_M:-4}"
@@ -85,6 +90,9 @@ mkdir -p \
   "$JIT_ROOT/cuda" \
   "$JIT_ROOT/deepgemm" \
   "$JIT_ROOT/torch_extensions" \
+  "$JIT_ROOT/cutedsl" \
+  "$JIT_ROOT/b12x" \
+  "$JIT_ROOT/xdg" \
   "$SCRIPT_DIR/.run-state"
 
 # Build vllm serve command args
@@ -117,6 +125,10 @@ fi
 
 if [ "$LANGUAGE_MODEL_ONLY" = "1" ]; then
   VLLM_ARGS+=(--language-model-only)
+fi
+
+if [ "$SKIP_MM_PROFILING" = "1" ]; then
+  VLLM_ARGS+=(--skip-mm-profiling)
 fi
 
 if [ "$ENABLE_TOOL_CALLING" = "1" ]; then
@@ -152,6 +164,10 @@ if [ -n "$COMPILATION_CONFIG" ]; then
 fi
 
 if [ "$SPEC_MODE" = "dflash2" ]; then
+  if [ -z "$DRAFT_MODEL" ]; then
+    echo "[run.sh] ERROR: SPEC_MODE=dflash2 requires explicit DRAFT_MODEL=<hf-repo-or-path>." >&2
+    exit 1
+  fi
   SPEC_JSON="$(python3 - "$DRAFT_MODEL" "$NUM_SPEC_TOKENS" "$DRAFT_KV_DTYPE" "$DRAFT_LM_HEAD_QUANT" "$DRAFT_QUANT" "$SPEC_TOKENS_PER_BATCH_JSON" "$DRAFT_ATTN_BACKEND" "$ENABLE_ADAPTIVE_VERIFICATION" <<'PY'
 import json, sys
 model, nspec, kv_dt, lm_q, d_q, batch_sched, attn_be, adapt_v = sys.argv[1:9]
@@ -223,10 +239,16 @@ DOCKER_ENV_ARGS=(
   -e "CUDA_CACHE_PATH=/cache/jit/cuda"
   -e "DG_JIT_CACHE_DIR=/cache/jit/deepgemm"
   -e "TORCH_EXTENSIONS_DIR=/cache/jit/torch_extensions"
+  -e "CUTE_DSL_CACHE_DIR=/cache/jit/cutedsl"
+  -e "B12X_COMPILE_CACHE_DIR=/cache/jit/b12x"
+  -e "XDG_CACHE_HOME=/cache/jit/xdg"
   -e "QWEN4_DFLASH_AUX_MODE=${QWEN4_DFLASH_AUX_MODE}"
   -e "QWEN4_PLE_AIO=${QWEN4_PLE_AIO}"
+  -e "QWEN4_PLE_AIO_ASYNC=${QWEN4_PLE_AIO_ASYNC}"
+  -e "QWEN4_PLE_AIO_ASYNC_MIN_TOKENS=${QWEN4_PLE_AIO_ASYNC_MIN_TOKENS}"
   -e "QWEN4_PLE_AIO_THREADS=${QWEN4_PLE_AIO_THREADS}"
   -e "QWEN4_PLE_AIO_QD=${QWEN4_PLE_AIO_QD}"
+  -e "QWEN4_CUTEDSL_DISK_CACHE=${QWEN4_CUTEDSL_DISK_CACHE}"
   -e "QWEN4_ODIRECT_LOAD=${QWEN4_ODIRECT_LOAD}"
   -e "QWEN4_STARTUP_ZYGOTE=${QWEN4_STARTUP_ZYGOTE}"
   -e "QWEN4_T22_PREFILL_MOE=${QWEN4_T22_PREFILL_MOE}"
@@ -348,6 +370,9 @@ cat > "$SCRIPT_DIR/.run-state/last_launch.json" <<EOF
   "compilation_config": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$COMPILATION_CONFIG"),
   "engram_config": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$ENGRAM_CONFIG"),
   "ple_aio": "$QWEN4_PLE_AIO",
+  "ple_aio_async": "$QWEN4_PLE_AIO_ASYNC",
+  "cutedsl_disk_cache": "$QWEN4_CUTEDSL_DISK_CACHE",
+  "skip_mm_profiling": "$SKIP_MM_PROFILING",
   "odirect_load": "$QWEN4_ODIRECT_LOAD",
   "startup_zygote": "$QWEN4_STARTUP_ZYGOTE",
   "t22_prefill_moe": "$QWEN4_T22_PREFILL_MOE",

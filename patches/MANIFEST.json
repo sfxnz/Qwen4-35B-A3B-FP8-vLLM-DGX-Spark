@@ -79,12 +79,34 @@
     },
     {
       "pr": 66791,
-      "title": "Qwen4Exp SM121 2048-width skinny GEMM plans and HC up-gate-mix SM120/121 guard (with #71906)",
+      "title": "Qwen4Exp SM121 skinny GEMM plans",
       "url": "https://github.com/vllm-project/vllm/pull/66791",
-      "author": "vLLM contributors / sfxnz adaptation",
+      "author": "positive666",
+      "head_sha": "c9ad4977adbc",
+      "merge_sha": "e1dceabda959",
       "license": "Apache-2.0",
-      "status_in_base_image": "partial (2560-width only, sm90-only guard)",
+      "status_in_base_image": "partial (2560-width only; extended to 2048-width in 0006)",
       "applied_patch": "patches/tier1/0006-sm121-2048-skinny-gemm-and-hc-up-gate-mix.patch"
+    },
+    {
+      "pr": 71906,
+      "title": "Qwen4Exp HC up_gate_mix Triton fusion",
+      "url": "https://github.com/vllm-project/vllm/pull/71906",
+      "author": "LDD19",
+      "head_sha": "291214116c05",
+      "license": "Apache-2.0",
+      "status_in_base_image": "partial (sm90-only guard; extended to sm120/121 in 0006)",
+      "applied_patch": "patches/tier1/0006-sm121-2048-skinny-gemm-and-hc-up-gate-mix.patch"
+    },
+    {
+      "pr": 71760,
+      "title": "[Recipe] Qwen4-35B-A3B: add DGX Spark (GB10)",
+      "url": "https://github.com/vllm-project/vllm/pull/71760",
+      "author": "kihan-lee",
+      "head_sha": "e407200c8abc",
+      "merge_sha": "2d97547718d5",
+      "license": "Apache-2.0",
+      "status_in_base_image": "inspiration (GB10 FP8 KV cache and ready timeout defaults)"
     },
     {
       "pr": 71185,

@@ -10,9 +10,11 @@ commands) and fires opt-in hooks strictly when the corresponding vLLM module loa
 All optimization toggles default to OFF (`0` / empty) so every lever is independently
 A/B-testable without rebuilding the Docker image:
   - `QWEN4_PLE_AIO=1`                : T2-3 512B O_DIRECT Linux AIO for PLE disk offload
+      * `QWEN4_PLE_AIO_ASYNC=1`      : async Layer-0 overlap for prefill PLE AIO
+  - `QWEN4_CUTEDSL_DISK_CACHE=1`     : AOT ELF `.o` disk cache for CuTeDSL warmup kernels
   - `QWEN4_ODIRECT_LOAD=1`           : T1-6 single-node pinned O_DIRECT safetensors loader
-  - `QWEN4_T22_PREFILL_MOE=1`        : T2-2 v2 Blackwell sm_121 FP8 TC prefill MoE (M >= min_m)
-      * `QWEN4_T22_MIN_M=128`        : min token count to route prefill MoE to T2-2 v2
+  - `QWEN4_T22_PREFILL_MOE=1`        : T2-2 v3 deterministic Blackwell sm_121 FP8 TC prefill MoE (M >= min_m)
+      * `QWEN4_T22_MIN_M=256`        : min token count to route prefill MoE to T2-2 v3
       * `QWEN4_T22_BM_MODE=0`        : 0=auto, 64=BM64, 128=BM128
   - `QWEN4_T21_HYBRID_DENSE=<csv>`   : T2-1 hybrid regime-split MXFP8 dense / FP8 target lm_head
       * Comma-separated groups: `lm_head`, `gdn`, `qsa`, `shared_expert`, `hyper_connection`
@@ -51,6 +53,7 @@ def _is_mp_helper() -> bool:
 def _any_hook_requested() -> bool:
     return (
         os.environ.get("QWEN4_PLE_AIO", "0") == "1"
+        or os.environ.get("QWEN4_CUTEDSL_DISK_CACHE", "0") == "1"
         or os.environ.get("QWEN4_ODIRECT_LOAD", "0") == "1"
         or os.environ.get("QWEN4_STARTUP_ZYGOTE", "0") == "1"
         or os.environ.get("QWEN4_T22_PREFILL_MOE", "0") == "1"
@@ -77,6 +80,33 @@ def _hook_ple_aio(_module) -> None:
     import ple_aio_offload
 
     ple_aio_offload.install()
+
+
+def _hook_cutedsl_hc(module) -> None:
+    if os.environ.get("QWEN4_CUTEDSL_DISK_CACHE", "0") != "1":
+        return
+    _ensure_paths()
+    import cutedsl_disk_cache
+
+    cutedsl_disk_cache.install_hc_down_silu(module)
+
+
+def _hook_cutedsl_skinny(module) -> None:
+    if os.environ.get("QWEN4_CUTEDSL_DISK_CACHE", "0") != "1":
+        return
+    _ensure_paths()
+    import cutedsl_disk_cache
+
+    cutedsl_disk_cache.install_skinny_gemm(module)
+
+
+def _hook_cutedsl_warmup(module) -> None:
+    if os.environ.get("QWEN4_CUTEDSL_DISK_CACHE", "0") != "1":
+        return
+    _ensure_paths()
+    import cutedsl_disk_cache
+
+    cutedsl_disk_cache.install_warmup_summary(module)
 
 
 def _hook_odirect_load(_module) -> None:
@@ -107,7 +137,7 @@ def _hook_startup_zygote_eu(_module) -> None:
 
 
 def _hook_t22_prefill_moe(fp8_mod) -> None:
-    """Wrap Fp8MoEMethod.apply to dispatch large-M prefill MoE to T2-2 v2 on sm_121."""
+    """Wrap Fp8MoEMethod.apply to dispatch large-M prefill MoE to T2-2 v3 on sm_121."""
     if os.environ.get("QWEN4_T22_PREFILL_MOE", "0") != "1":
         return
     cls = getattr(fp8_mod, "Fp8MoEMethod", None)
@@ -168,7 +198,7 @@ def _hook_t22_prefill_moe(fp8_mod) -> None:
                     if not _T22_LOGGED:
                         _T22_LOGGED = True
                         print(
-                            f"qwen4: T2-2 v2 sm_121 FP8 TC prefill MoE active "
+                            f"qwen4: T2-2 v3 sm_121 FP8 TC prefill MoE active "
                             f"(first M={x.shape[0]}, min_m={min_m}, bm_mode={bm_mode})",
                             flush=True,
                         )
@@ -177,7 +207,7 @@ def _hook_t22_prefill_moe(fp8_mod) -> None:
                 if not _T22_WARNED:
                     _T22_WARNED = True
                     print(
-                        f"qwen4: T2-2 v2 prefill MoE fallback -> Triton ({exc!r})",
+                        f"qwen4: T2-2 v3 prefill MoE fallback -> Triton ({exc!r})",
                         flush=True,
                     )
         return orig_apply(
@@ -193,7 +223,7 @@ def _hook_t22_prefill_moe(fp8_mod) -> None:
     wrapped_apply._qwen4_t22 = True
     cls.apply = wrapped_apply
     print(
-        f"qwen4: T2-2 v2 sm_121 FP8 TC prefill MoE hook armed (min_m={min_m}, bm_mode={bm_mode})",
+        f"qwen4: T2-2 v3 sm_121 FP8 TC prefill MoE hook armed (min_m={min_m}, bm_mode={bm_mode})",
         flush=True,
     )
 
@@ -604,6 +634,10 @@ def bootstrap() -> None:
         callbacks["vllm.v1.engine.utils"] = _hook_startup_zygote_eu
     if os.environ.get("QWEN4_PLE_AIO", "0") == "1":
         callbacks["vllm.models.qwen4_exp.nvidia.ngram_embedding"] = _hook_ple_aio
+    if os.environ.get("QWEN4_CUTEDSL_DISK_CACHE", "0") == "1":
+        callbacks["vllm.models.qwen4_exp.nvidia.ops.cute_dsl.hc_down_silu"] = _hook_cutedsl_hc
+        callbacks["vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm"] = _hook_cutedsl_skinny
+        callbacks["vllm.model_executor.warmup.cutedsl_warmup"] = _hook_cutedsl_warmup
     if os.environ.get("QWEN4_ODIRECT_LOAD", "0") == "1":
         callbacks["vllm.model_executor.model_loader.default_loader"] = _hook_odirect_load
     if os.environ.get("QWEN4_T22_PREFILL_MOE", "0") == "1":

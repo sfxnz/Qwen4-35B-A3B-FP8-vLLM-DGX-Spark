@@ -50,14 +50,20 @@ Upstream Components and Attributions
      URL: https://github.com/vllm-project/vllm/pull/71367
      Pinned SHA: d0da5f848a81ef89343da08228084bdb5e0520b6
      Applied in: patches/tier1/0005-pr71367-sm120-fp8-moe-triton.patch
-   - PR #66791 and PR #71906 (Qwen4Exp SM121 skinny GEMM and HC Triton fusion)
+   - PR #66791 (Qwen4Exp SM121 skinny GEMM plans) by positive666
      URL: https://github.com/vllm-project/vllm/pull/66791
-     URL: https://github.com/vllm-project/vllm/pull/71906
+     Head SHA: c9ad4977adbc (merged at e1dceabda959)
      License: Apache-2.0
      Adapted in: patches/tier1/0006-sm121-2048-skinny-gemm-and-hc-up-gate-mix.patch
-   - PR #71760 ([Recipe] Qwen4-35B-A3B: add DGX Spark (GB10))
-     by kihan-lee
+   - PR #71906 (Qwen4Exp HC up_gate_mix Triton fusion) by LDD19
+     URL: https://github.com/vllm-project/vllm/pull/71906
+     Head SHA: 291214116c05
+     License: Apache-2.0
+     Adapted in: patches/tier1/0006-sm121-2048-skinny-gemm-and-hc-up-gate-mix.patch
+   - PR #71760 ([Recipe] Qwen4-35B-A3B: add DGX Spark (GB10)) by kihan-lee
      URL: https://github.com/vllm-project/vllm/pull/71760
+     Head SHA: e407200c8abc (merged at 2d97547718d5)
+     License: Apache-2.0
      Inspiration for GB10 FP8 KV cache and ready timeout defaults.
 
 4. MIT-Licensed Recipe Infrastructure and Kernels Adapted or Authored:
@@ -68,6 +74,12 @@ Upstream Components and Attributions
      kernels/hybrid_fp8_dense.py (M-bucketing and F8_128x4 scale swizzle from
      prefill_mxfp8_cudnn.py), and kernels/ple_aio_native.c (O_DIRECT Linux AIO pattern
      from engram_native.c).
+   - Original MIT recipe kernels and runtime hooks (Copyright 2026 sfxnz):
+     patches/tier1/qwen4_site_hooks.py, kernels/ple_aio_offload.py (512B O_DIRECT Linux
+     AIO + async Layer-0 overlap), kernels/moe_fp8_prefill_sm121.cu/.py (deterministic
+     FP32 Blackwell sm_121 FP8 TC prefill MoE v3), kernels/hybrid_fp8_dense.cu/.py
+     (regime-split MXFP8/FP8 dense + lm_head), and kernels/cutedsl_disk_cache.py
+     (AOT ELF .o disk cache for CuTeDSL TVM-FFI warmup kernels).
    - FlashInfer (Apache-2.0, flashinfer-ai/flashinfer): mm_mxfp8 / mxfp8_quantize.
 
 5. Speculative Drafters (License Status Noted Explicitly):

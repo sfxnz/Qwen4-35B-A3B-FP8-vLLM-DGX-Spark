@@ -1,6 +1,8 @@
 .run-state/
 __pycache__/
 *.pyc
+*.so
+*.o
 *.log
 *.nsys-rep
 *.sqlite
