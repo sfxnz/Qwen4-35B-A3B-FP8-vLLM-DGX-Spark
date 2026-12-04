@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Add missing Qwen4-35B-A3B (hidden=2048, TP=1) shapes to QWEN4_EXP_SM121_GEMM_PLANS,
 # match ParallelLMHead with UnquantizedLinearMethod (excluded from FP8 quant),
-# and enable hc_up_gate_mix_small_m (M<=16) + hc_up_gate_mix_triton (M>=32) on SM120/121
+# and enable hc_up_gate_mix_small_m (M<=16) + hc_up_gate_mix_triton (M>=256) on SM120/121
 # (inspired by upstream vLLM PR #66791 and PR #71906, Apache-2.0).
 
 --- a/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py	2026-12-04 19:44:24.897042175 +0000
@@ -146,8 +146,8 @@
                  return hc_up_gate_mix_small_m(lowrank, xn, w_up)
 -            # #66791 built the Triton kernel for long prefill.
 -            if self._use_hc_up_gate_mix_triton and num_tokens >= 512:
-+            # #66791/#71906 Triton kernel eliminates gate [M, 8192] DRAM traffic on prefill/C4.
-+            if self._use_hc_up_gate_mix_triton and num_tokens >= 32:
++            # #66791/#71906 Triton kernel eliminates gate [M, 8192] DRAM traffic on prefill (M>=256).
++            if self._use_hc_up_gate_mix_triton and num_tokens >= 256:
                  return hc_up_gate_mix_triton(lowrank, xn, w_up)
  
          gate = self.input_mix_weight_up(lowrank)  # [M, D]
