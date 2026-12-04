@@ -195,7 +195,7 @@ class MemMonitor(threading.Thread):
 
 
 def scrape_spec_metrics(base_url):
-    """Scrape vLLM Prometheus speculative decoding counters."""
+    """Scrape vLLM Prometheus speculative decoding counters (exact metric names)."""
     metrics = {"drafts": 0.0, "draft_tokens": 0.0, "accepted_tokens": 0.0, "found": False}
     try:
         with urllib.request.urlopen(base_url + "/metrics", timeout=5) as r:
@@ -207,17 +207,18 @@ def scrape_spec_metrics(base_url):
             if len(parts) < 2:
                 continue
             key, val_s = parts[0], parts[-1]
+            metric_name = key.split("{", 1)[0]
             try:
                 val = float(val_s)
             except ValueError:
                 continue
-            if key.startswith("vllm:spec_decode_num_drafts"):
+            if metric_name in ("vllm:spec_decode_num_drafts_total", "vllm:spec_decode_num_drafts"):
                 metrics["drafts"] += val
                 metrics["found"] = True
-            elif key.startswith("vllm:spec_decode_num_draft_tokens"):
+            elif metric_name in ("vllm:spec_decode_num_draft_tokens_total", "vllm:spec_decode_num_draft_tokens"):
                 metrics["draft_tokens"] += val
                 metrics["found"] = True
-            elif key.startswith("vllm:spec_decode_num_accepted_tokens"):
+            elif metric_name in ("vllm:spec_decode_num_accepted_tokens_total", "vllm:spec_decode_num_accepted_tokens"):
                 metrics["accepted_tokens"] += val
                 metrics["found"] = True
     except Exception:
