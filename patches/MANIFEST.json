@@ -56,6 +56,17 @@
       "local_diff": "patches/upstream/pr_71743.diff"
     },
     {
+      "pr": 54912,
+      "title": "[Bugfix] Widen the QSA raw-key ring instead of asserting divisibility",
+      "url": "https://github.com/vllm-project/vllm/pull/54912",
+      "author": "jschmied",
+      "head_sha": "83eb5568c0d8048ac33ff97ace373fdcecaeac65",
+      "license": "Apache-2.0",
+      "status_in_base_image": "missing (required for K=5..8 on Qwen4 QSA)",
+      "applied_patch": "patches/bringup/0004-pr54912-qsa-ring-widening.patch",
+      "local_diff": "patches/upstream/pr_54912.diff"
+    },
+    {
       "pr": 71367,
       "title": "[Perf][MoE] Prefer Triton for block-FP8 experts on SM120 family",
       "url": "https://github.com/vllm-project/vllm/pull/71367",

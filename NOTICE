@@ -40,6 +40,11 @@ Upstream Components and Attributions
      URL: https://github.com/vllm-project/vllm/pull/71743
      Pinned SHA: 663f7aae72508004cd75228145adb0a7f700fbb6
      Applied in: patches/bringup/0003-pr71743-dflash2-draft-lm-head-quant.patch
+   - PR #54912 ([Bugfix] Widen the QSA raw-key ring instead of asserting divisibility)
+     by jschmied
+     URL: https://github.com/vllm-project/vllm/pull/54912
+     Pinned SHA: 83eb5568c0d8048ac33ff97ace373fdcecaeac65
+     Applied in: patches/bringup/0004-pr54912-qsa-ring-widening.patch
    - PR #71367 ([Perf][MoE] Prefer Triton for block-FP8 experts on SM120 family)
      by positive666
      URL: https://github.com/vllm-project/vllm/pull/71367
