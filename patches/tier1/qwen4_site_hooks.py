@@ -115,7 +115,7 @@ def _hook_t22_prefill_moe(fp8_mod) -> None:
         return
 
     _ensure_paths()
-    min_m = int(os.environ.get("QWEN4_T22_MIN_M", "128") or "128")
+    min_m = int(os.environ.get("QWEN4_T22_MIN_M", "256") or "256")
     bm_mode = int(os.environ.get("QWEN4_T22_BM_MODE", "0") or "0")
 
     import torch
