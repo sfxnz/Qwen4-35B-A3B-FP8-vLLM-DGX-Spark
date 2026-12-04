@@ -36,4 +36,5 @@ assert supports_eagle3(Qwen4ExpForConditionalGeneration), "Qwen4ExpForConditiona
 assert "draft_lm_head_quantization" in DFlash2SpeculatorConfig.supported_options; \
 assert (248320, 2048) in QWEN4_EXP_SM121_GEMM_PLANS, "2048-width SM121 skinny GEMM plan missing"; \
 assert (12288, 2048) in QWEN4_EXP_SM121_GEMM_PLANS, "GDN QKVZ SM121 skinny GEMM plan missing"; \
+qwen4_site_hooks._register_t21_custom_ops(); \
 print("Tier 1 + Tier 2 opt-in image verification PASSED:", vllm.__version__)'

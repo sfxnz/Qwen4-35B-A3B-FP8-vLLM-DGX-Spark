@@ -29,7 +29,7 @@ import importlib.machinery
 import os
 import sys
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Optional
 
 _INSTALLED = False
 _T22_SCRATCH: dict[str, object] = {}
@@ -189,6 +189,11 @@ def _register_t21_custom_ops() -> None:
     import hybrid_fp8_dense as t21
     from vllm.utils.torch_utils import direct_register_custom_op
 
+    # Expose torch/Optional in module globals so torch._library.infer_schema
+    # can resolve stringified PEP 563 annotations on direct_register_custom_op.
+    globals()["torch"] = torch
+    globals()["Optional"] = Optional
+
     _fi_cache: dict[str, object] = {}
 
     def _get_fi():
@@ -209,7 +214,7 @@ def _register_t21_custom_ops() -> None:
         w_q_u8: torch.Tensor,
         w_sf_lin: torch.Tensor,
         w_sf_swiz: torch.Tensor,
-        bias: torch.Tensor | None,
+        bias: Optional[torch.Tensor],
         small_m_max: int,
         prefill_min_m: int,
         can_cudnn: bool,
@@ -259,7 +264,7 @@ def _register_t21_custom_ops() -> None:
         w_q_u8: torch.Tensor,
         w_sf_lin: torch.Tensor,
         w_sf_swiz: torch.Tensor,
-        bias: torch.Tensor | None,
+        bias: Optional[torch.Tensor],
         small_m_max: int,
         prefill_min_m: int,
         can_cudnn: bool,
@@ -270,7 +275,7 @@ def _register_t21_custom_ops() -> None:
         x: torch.Tensor,
         w_q_u8: torch.Tensor,
         row_scale: torch.Tensor,
-        bias: torch.Tensor | None,
+        bias: Optional[torch.Tensor],
         w8a16_max_m: int,
     ) -> torch.Tensor:
         orig_shape = x.shape
@@ -300,7 +305,7 @@ def _register_t21_custom_ops() -> None:
         x: torch.Tensor,
         w_q_u8: torch.Tensor,
         row_scale: torch.Tensor,
-        bias: torch.Tensor | None,
+        bias: Optional[torch.Tensor],
         w8a16_max_m: int,
     ) -> torch.Tensor:
         return x.new_empty((*x.shape[:-1], w_q_u8.shape[0]), dtype=torch.bfloat16)
