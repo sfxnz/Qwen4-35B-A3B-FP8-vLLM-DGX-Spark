@@ -22,6 +22,7 @@ DRAFT_KV_DTYPE="${DRAFT_KV_DTYPE:-bfloat16}"
 DRAFT_LM_HEAD_QUANT="${DRAFT_LM_HEAD_QUANT:-}"
 DRAFT_QUANT="${DRAFT_QUANT:-}"
 SPEC_TOKENS_PER_BATCH_JSON="${SPEC_TOKENS_PER_BATCH_JSON:-}"
+ENABLE_ADAPTIVE_VERIFICATION="${ENABLE_ADAPTIVE_VERIFICATION:-0}"
 DRAFT_ATTN_BACKEND="${DRAFT_ATTN_BACKEND:-}"
 QWEN4_DFLASH_AUX_MODE="${QWEN4_DFLASH_AUX_MODE:-post_mix}"
 
@@ -150,9 +151,9 @@ if [ -n "$COMPILATION_CONFIG" ]; then
 fi
 
 if [ "$SPEC_MODE" = "dflash2" ]; then
-  SPEC_JSON="$(python3 - "$DRAFT_MODEL" "$NUM_SPEC_TOKENS" "$DRAFT_KV_DTYPE" "$DRAFT_LM_HEAD_QUANT" "$DRAFT_QUANT" "$SPEC_TOKENS_PER_BATCH_JSON" "$DRAFT_ATTN_BACKEND" <<'PY'
+  SPEC_JSON="$(python3 - "$DRAFT_MODEL" "$NUM_SPEC_TOKENS" "$DRAFT_KV_DTYPE" "$DRAFT_LM_HEAD_QUANT" "$DRAFT_QUANT" "$SPEC_TOKENS_PER_BATCH_JSON" "$DRAFT_ATTN_BACKEND" "$ENABLE_ADAPTIVE_VERIFICATION" <<'PY'
 import json, sys
-model, nspec, kv_dt, lm_q, d_q, batch_sched, attn_be = sys.argv[1:8]
+model, nspec, kv_dt, lm_q, d_q, batch_sched, attn_be, adapt_v = sys.argv[1:9]
 d = {
     "method": "dflash",
     "model": model,
@@ -168,6 +169,8 @@ if batch_sched:
     d["num_speculative_tokens_per_batch_size"] = json.loads(batch_sched)
 if attn_be:
     d["attention_backend"] = attn_be
+if adapt_v == "1":
+    d["enable_adaptive_verification"] = True
 print(json.dumps(d))
 PY
 )"
@@ -338,6 +341,7 @@ cat > "$SCRIPT_DIR/.run-state/last_launch.json" <<EOF
   "draft_lm_head_quant": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$DRAFT_LM_HEAD_QUANT"),
   "draft_quant": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$DRAFT_QUANT"),
   "spec_tokens_per_batch": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$SPEC_TOKENS_PER_BATCH_JSON"),
+  "enable_adaptive_verification": "$ENABLE_ADAPTIVE_VERIFICATION",
   "mamba_ssm_cache_dtype": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$MAMBA_SSM_CACHE_DTYPE"),
   "compilation_config": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$COMPILATION_CONFIG"),
   "engram_config": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$ENGRAM_CONFIG"),

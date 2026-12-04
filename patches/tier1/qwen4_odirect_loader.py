@@ -48,11 +48,7 @@ ZERO_COPY_MIN_BYTES = 1024 * 1024  # Clone tensors < 1 MiB for absolute slot saf
 PLE_SHARD_MARKER = ".ple.ple_embedding.ngram_embedding.shard_"
 STREAMED_PREFIXES = (
     "model.language_model.",
-    "model.",
-    "layers.",
     "lm_head.",
-    "embed_tokens.",
-    "fc.",
 )
 
 _TLS = threading.local()
@@ -518,6 +514,21 @@ def install() -> str:
             return
 
         model = getattr(_TLS, "model", None)
+        cls_name = type(model).__name__ if model is not None else ""
+        # Only stream Qwen4 target models (which consume weights incrementally via AutoWeightsLoader).
+        # Small draft models like DFlash2Qwen3ForCausalLM materialize `model_weights = dict(weights)`
+        # before GPU copy, which requires immutable views from stock safe_open.
+        if cls_name not in ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"):
+            yield from orig_iter(
+                hf_weights_files,
+                use_tqdm_on_load,
+                safetensors_load_strategy,
+                local_expert_ids,
+                *args,
+                **kwargs,
+            )
+            return
+
         skip_mtp, skip_visual, ple_disk_offload = _inspect_model_flags(model)
         sorted_files = sorted(hf_weights_files, key=wu_mod._natural_sort_key)
         dtype_map = _dtype_map()

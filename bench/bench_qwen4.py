@@ -617,10 +617,11 @@ def main():
                 client, args.base_url, "c1_greedy_code", CODE_PROMPTS,
                 reps=args.reps, max_tokens=args.max_tokens, temperature=0.0, thinking=False,
             )
-            record["c4_greedy_prose"] = run_cn_cell(
-                client, args.base_url, "c4_greedy_prose", 4, PROSE_PROMPTS,
-                max_tokens=args.max_tokens, temperature=0.0, thinking=False,
-            )
+            for conc in [int(x) for x in args.concurrency.split(",") if x.strip()]:
+                record[f"c{conc}_greedy_prose"] = run_cn_cell(
+                    client, args.base_url, f"c{conc}_greedy_prose", conc, PROSE_PROMPTS,
+                    max_tokens=args.max_tokens, temperature=0.0, thinking=False,
+                )
             prefill_lens = [int(x) for x in args.prefill.split(",") if x.strip()]
             pf, pf_flags = run_cold_prefill(client, prefill_lens)
             record["cold_prefill"] = pf
