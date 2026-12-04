@@ -52,6 +52,7 @@ def _any_hook_requested() -> bool:
     return (
         os.environ.get("QWEN4_PLE_AIO", "0") == "1"
         or os.environ.get("QWEN4_ODIRECT_LOAD", "0") == "1"
+        or os.environ.get("QWEN4_STARTUP_ZYGOTE", "0") == "1"
         or os.environ.get("QWEN4_T22_PREFILL_MOE", "0") == "1"
         or bool((os.environ.get("QWEN4_T21_HYBRID_DENSE", "") or "").strip())
     )
@@ -85,6 +86,24 @@ def _hook_odirect_load(_module) -> None:
     import qwen4_odirect_loader
 
     qwen4_odirect_loader.install()
+
+
+def _hook_startup_zygote_su(_module) -> None:
+    if os.environ.get("QWEN4_STARTUP_ZYGOTE", "0") != "1":
+        return
+    _ensure_paths()
+    import qwen4_startup_zygote
+
+    qwen4_startup_zygote.install_mp_context_hook()
+
+
+def _hook_startup_zygote_eu(_module) -> None:
+    if os.environ.get("QWEN4_STARTUP_ZYGOTE", "0") != "1":
+        return
+    _ensure_paths()
+    import qwen4_startup_zygote
+
+    qwen4_startup_zygote.install_engine_utils_hook()
 
 
 def _hook_t22_prefill_moe(fp8_mod) -> None:
@@ -576,6 +595,13 @@ def bootstrap() -> None:
     _INSTALLED = True
 
     callbacks: dict[str, Callable[[object], None]] = {}
+    if os.environ.get("QWEN4_STARTUP_ZYGOTE", "0") == "1":
+        _ensure_paths()
+        import qwen4_startup_zygote
+
+        qwen4_startup_zygote.arm_early()
+        callbacks["vllm.utils.system_utils"] = _hook_startup_zygote_su
+        callbacks["vllm.v1.engine.utils"] = _hook_startup_zygote_eu
     if os.environ.get("QWEN4_PLE_AIO", "0") == "1":
         callbacks["vllm.models.qwen4_exp.nvidia.ngram_embedding"] = _hook_ple_aio
     if os.environ.get("QWEN4_ODIRECT_LOAD", "0") == "1":

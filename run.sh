@@ -51,6 +51,7 @@ QWEN4_PLE_AIO="${QWEN4_PLE_AIO:-0}"
 QWEN4_PLE_AIO_THREADS="${QWEN4_PLE_AIO_THREADS:-4}"
 QWEN4_PLE_AIO_QD="${QWEN4_PLE_AIO_QD:-64}"
 QWEN4_ODIRECT_LOAD="${QWEN4_ODIRECT_LOAD:-0}"
+QWEN4_STARTUP_ZYGOTE="${QWEN4_STARTUP_ZYGOTE:-0}"
 QWEN4_T22_PREFILL_MOE="${QWEN4_T22_PREFILL_MOE:-0}"
 QWEN4_T22_MIN_M="${QWEN4_T22_MIN_M:-128}"
 QWEN4_T22_BM_MODE="${QWEN4_T22_BM_MODE:-0}"
@@ -227,6 +228,7 @@ DOCKER_ENV_ARGS=(
   -e "QWEN4_PLE_AIO_THREADS=${QWEN4_PLE_AIO_THREADS}"
   -e "QWEN4_PLE_AIO_QD=${QWEN4_PLE_AIO_QD}"
   -e "QWEN4_ODIRECT_LOAD=${QWEN4_ODIRECT_LOAD}"
+  -e "QWEN4_STARTUP_ZYGOTE=${QWEN4_STARTUP_ZYGOTE}"
   -e "QWEN4_T22_PREFILL_MOE=${QWEN4_T22_PREFILL_MOE}"
   -e "QWEN4_T22_MIN_M=${QWEN4_T22_MIN_M}"
   -e "QWEN4_T22_BM_MODE=${QWEN4_T22_BM_MODE}"
@@ -347,6 +349,7 @@ cat > "$SCRIPT_DIR/.run-state/last_launch.json" <<EOF
   "engram_config": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$ENGRAM_CONFIG"),
   "ple_aio": "$QWEN4_PLE_AIO",
   "odirect_load": "$QWEN4_ODIRECT_LOAD",
+  "startup_zygote": "$QWEN4_STARTUP_ZYGOTE",
   "t22_prefill_moe": "$QWEN4_T22_PREFILL_MOE",
   "t21_hybrid_dense": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$QWEN4_T21_HYBRID_DENSE"),
   "ready_s": $READY_S,

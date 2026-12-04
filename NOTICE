@@ -63,9 +63,10 @@ Upstream Components and Attributions
 4. MIT-Licensed Recipe Infrastructure and Kernels Adapted or Authored:
    - sfxnz/DeepSeek-V4.1-Flash-1017-EXL3-2.7bpw-vLLM-2x-DGX-Spark (MIT License)
      Pinned Commit: 98341aa4
-     Adapted in: patches/tier1/qwen4_odirect_loader.py (from docker/patch/odirect_loader.py)
-     and kernels/hybrid_fp8_dense.py (M-bucketing and F8_128x4 scale swizzle from
-     prefill_mxfp8_cudnn.py) and kernels/ple_aio_native.c (O_DIRECT Linux AIO pattern
+     Adapted in: patches/tier1/qwen4_odirect_loader.py (from docker/patch/odirect_loader.py),
+     patches/tier1/qwen4_startup_zygote.py (from docker/patch/startup_zygote.py),
+     kernels/hybrid_fp8_dense.py (M-bucketing and F8_128x4 scale swizzle from
+     prefill_mxfp8_cudnn.py), and kernels/ple_aio_native.c (O_DIRECT Linux AIO pattern
      from engram_native.c).
    - FlashInfer (Apache-2.0, flashinfer-ai/flashinfer): mm_mxfp8 / mxfp8_quantize.
 

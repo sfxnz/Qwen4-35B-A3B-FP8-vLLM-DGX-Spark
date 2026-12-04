@@ -5,7 +5,7 @@ FROM vllm/vllm-openai:qwen4-arm64-cu132@sha256:d835af2c76ac370346ada7d8e8e61152f
 
 COPY patches/bringup/ /tmp/bringup_patches/
 COPY patches/tier1/*.patch /tmp/tier1_patches/
-COPY patches/tier1/qwen4_odirect_loader.py patches/tier1/qwen4_site_hooks.py /opt/qwen4/hooks/
+COPY patches/tier1/qwen4_odirect_loader.py patches/tier1/qwen4_startup_zygote.py patches/tier1/qwen4_site_hooks.py /opt/qwen4/hooks/
 COPY kernels/ /opt/qwen4/kernels/
 COPY microbench/common.py /opt/qwen4/microbench/common.py
 
