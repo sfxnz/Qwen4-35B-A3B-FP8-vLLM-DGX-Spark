@@ -428,6 +428,7 @@ def _apply_t21_hybrid_dense(model, groups: list[str]) -> None:
                     w_q.numel() + row_s.numel() * 4
                 )
                 del child._parameters["weight"]
+                child.use_skinny_gemm = False
                 child.register_buffer("t21_w_q_u8", w_q)
                 child.register_buffer("t21_row_scale", row_s)
                 child.quant_method = (
@@ -448,6 +449,7 @@ def _apply_t21_hybrid_dense(model, groups: list[str]) -> None:
                     w_q_u8.numel() + w_sf_lin.numel() + w_sf_swiz.numel()
                 )
                 del child._parameters["weight"]
+                child.use_skinny_gemm = False
                 child.register_buffer("t21_w_q_u8", w_q_u8)
                 child.register_buffer("t21_w_sf_lin", w_sf_lin)
                 child.register_buffer("t21_w_sf_swiz", w_sf_swiz)
