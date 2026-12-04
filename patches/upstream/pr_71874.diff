@@ -1,0 +1,38 @@
+diff --git a/tests/v1/spec_decode/test_dflash_prepare_inputs.py b/tests/v1/spec_decode/test_dflash_prepare_inputs.py
+index 1d1e7452293f..f3ad66bdd85d 100644
+--- a/tests/v1/spec_decode/test_dflash_prepare_inputs.py
++++ b/tests/v1/spec_decode/test_dflash_prepare_inputs.py
+@@ -242,6 +242,18 @@ def test_prepare_dflash_inputs_never_writes_the_null_block():
+     ]
+ 
+ 
++def test_prepare_dflash_inputs_never_writes_past_the_context_limit():
++    # The block table ends at the 128-token context limit. The last query row
++    # is at position 128; a clamped block lookup would give it slot 160, which
++    # holds the KV of position 124.
++    out = _run_prepare(
++        target_positions=[124, 125, 126, 127],
++        block_table_values=list(range(9, 41)),
++    )
++
++    assert out.query_slot_mapping[:3].tolist() == [162, 163, PAD_SLOT_ID]
++
++
+ def test_prepare_dflash_inputs_compiles_once_for_all_query_lengths():
+     def compiled_variants() -> set:
+         return {
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py b/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
+index c809eb98ce5f..e49986a6dc71 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
+@@ -906,7 +906,9 @@ def _prepare_dflash_inputs_kernel(
+     ).to(tl.int64)
+     # A null block is never a writable cache slot. This can occur when a
+     # sliding-window block table contains evicted/global padding entries.
+-    q_resident = is_query & (q_block_id != 0)
++    # Neither is a position past the context limit: its clamped block lookup
++    # would land on the slot of an earlier position.
++    q_resident = is_query & (q_block_id != 0) & (query_pos < max_model_len)
+     local_q_slot = cp_local_slot(
+         query_pos,
+         q_block_id,

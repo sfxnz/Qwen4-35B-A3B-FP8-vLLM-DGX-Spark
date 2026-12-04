@@ -1,0 +1,646 @@
+diff --git a/.buildkite/test_areas/models_basic.yaml b/.buildkite/test_areas/models_basic.yaml
+index ccdaf3aa613b..9afeb056606c 100644
+--- a/.buildkite/test_areas/models_basic.yaml
++++ b/.buildkite/test_areas/models_basic.yaml
+@@ -481,6 +481,7 @@ steps:
+     - >-
+       pytest -v -s
+       models/qwen4_exp/test_config.py
++      models/qwen4_exp/test_aux_capture_config.py
+       models/qwen4_exp/test_ple.py
+ 
+ - label: ":nvidia: (B200) Qwen3.5"
+diff --git a/docs/features/speculative_decoding/eagle.md b/docs/features/speculative_decoding/eagle.md
+index 01022a37f29b..bf632ed763d0 100644
+--- a/docs/features/speculative_decoding/eagle.md
++++ b/docs/features/speculative_decoding/eagle.md
+@@ -68,6 +68,18 @@ MoE), gpt-oss, Gemma 4, and MiniMax-M3. DeepSeek-V4 and Kimi-K3 are also
+ supported on NVIDIA GPUs. Other targets are rejected at startup with
+ `<architecture> does not support <method> with pipeline parallelism`.
+ 
++!!! note "Qwen4Exp target-side auxiliary states"
++    On NVIDIA GPUs, Qwen4Exp (Qwen3.8-Flash-Next) can capture the decoder
++    states requested by a drafter and forward them across pipeline stages,
++    including a state captured at a stage boundary. Auxiliary layer L is the
++    completed output of decoder layer L - 1, averaged over the HC streams.
++    When needed, the last pipeline stage also retains the target input
++    embedding for the drafter.
++    The Qwen4Exp configuration admits DFlash and DSpark alongside native
++    MTP and linear n-gram proposers. DFlash and DSpark still require a
++    compatible trained drafter and attention backend; accepting the method
++    does not establish checkpoint compatibility or serving performance.
++
+ For example, to run gpt-oss with an EAGLE3 draft model across two pipeline
+ stages:
+ 
+diff --git a/tests/models/qwen4_exp/test_aux_capture_config.py b/tests/models/qwen4_exp/test_aux_capture_config.py
+new file mode 100644
+index 000000000000..aa6df0324460
+--- /dev/null
++++ b/tests/models/qwen4_exp/test_aux_capture_config.py
+@@ -0,0 +1,309 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++from dataclasses import replace
++
++import pytest
++import torch
++import torch.multiprocessing as mp
++from transformers import Qwen3Config, Qwen4ExpConfig, Qwen4ExpTextConfig
++
++from vllm.config import (
++    DeviceConfig,
++    ModelConfig,
++    ParallelConfig,
++    SpeculativeConfig,
++    VllmConfig,
++    set_current_vllm_config,
++)
++from vllm.distributed import (
++    cleanup_dist_env_and_memory,
++    init_distributed_environment,
++    initialize_model_parallel,
++)
++from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
++from vllm.model_executor.models.config import Qwen4ExpForConditionalGenerationConfig
++from vllm.model_executor.models.utils import PPMissingLayer
++from vllm.models.qwen4_exp.nvidia.model import (
++    Qwen4ExpForCausalLM,
++    Qwen4ExpForConditionalGeneration,
++)
++from vllm.sequence import IntermediateTensors
++from vllm.utils.network_utils import get_open_port
++from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
++    reserve_aux_intermediate_tensor_slots,
++)
++
++
++def _write_tiny_qwen4_exp_config(tmp_path, wrapped: bool = False) -> None:
++    hf_config = Qwen4ExpTextConfig(
++        vocab_size=64,
++        hidden_size=128,
++        intermediate_size=32,
++        num_hidden_layers=4,
++        num_attention_heads=2,
++        num_key_value_heads=1,
++        head_dim=64,
++        layer_types=["full_attention"] * 4,
++        num_experts=2,
++        num_experts_per_tok=1,
++        moe_intermediate_size=32,
++        shared_expert_intermediate_size=32,
++        hc_count=2,
++        hc_lowrank=4,
++        ple_layer_ids=[],
++        eos_token_id=1,
++    )
++    if wrapped:
++        hf_config = Qwen4ExpConfig(
++            architectures=["Qwen4ExpForConditionalGeneration"],
++            text_config=hf_config,
++        )
++    else:
++        hf_config.architectures = ["Qwen4ExpForCausalLM"]
++    hf_config.save_pretrained(tmp_path)
++
++
++def _make_vllm_config(
++    model_path: str, pp_size: int = 1, wrapped: bool = False
++) -> VllmConfig:
++    model_config = ModelConfig(
++        model=model_path,
++        skip_tokenizer_init=True,
++        max_model_len=32,
++        dtype="float32",
++        language_model_only=wrapped,
++    )
++    return VllmConfig(
++        model_config=model_config,
++        device_config=DeviceConfig(device="cpu"),
++        parallel_config=ParallelConfig(pipeline_parallel_size=pp_size),
++    )
++
++
++@pytest.mark.parametrize("wrapped", [False, True])
++def test_nvidia_qwen4_exp_selects_aux_capture_layers(tmp_path, wrapped: bool) -> None:
++    """Select the decoder layers whose incoming HC state feeds a drafter."""
++    _write_tiny_qwen4_exp_config(tmp_path, wrapped=wrapped)
++    vllm_config = _make_vllm_config(str(tmp_path), wrapped=wrapped)
++
++    with set_current_vllm_config(vllm_config):
++        init_distributed_environment(
++            world_size=1,
++            rank=0,
++            distributed_init_method=f"file://{tmp_path / 'dist'}",
++            backend="gloo",
++        )
++        try:
++            initialize_model_parallel(backend="gloo")
++            with torch.device("meta"):
++                model = (
++                    Qwen4ExpForConditionalGeneration(vllm_config=vllm_config)
++                    if wrapped
++                    else Qwen4ExpForCausalLM(vllm_config=vllm_config)
++                )
++            model.set_aux_hidden_state_layers((4, 2, 1, 0))
++            decoder = model.language_model.model if wrapped else model.model
++            assert decoder.aux_hidden_state_layers == (0, 1, 2, 4)
++            assert [layer.capture_aux_hidden_state for layer in decoder.layers] == [
++                False,
++                True,
++                True,
++                False,
++            ]
++            with pytest.raises(ValueError, match="valid layer indices"):
++                model.set_aux_hidden_state_layers((5,))
++            # A captured state is the incoming multi-stream state averaged over
++            # its HC streams, at native width.
++            streams = torch.randn(3, 2, 128)
++            captured = decoder.layers[1]._hc_stream_mean(
++                streams.flatten(-2), torch.arange(3)
++            )
++            torch.testing.assert_close(captured, streams.mean(dim=1))
++        finally:
++            cleanup_dist_env_and_memory()
++
++
++def _check_pp_aux_slots(rank: int, model_path: str, port: int, wrapped: bool) -> None:
++    vllm_config = _make_vllm_config(model_path, pp_size=2, wrapped=wrapped)
++    with set_current_vllm_config(vllm_config):
++        init_distributed_environment(
++            world_size=2,
++            rank=rank,
++            local_rank=rank,
++            distributed_init_method=f"tcp://127.0.0.1:{port}",
++            backend="gloo",
++        )
++        try:
++            initialize_model_parallel(pipeline_model_parallel_size=2, backend="gloo")
++            with torch.device("meta"):
++                model = (
++                    Qwen4ExpForConditionalGeneration(vllm_config=vllm_config)
++                    if wrapped
++                    else Qwen4ExpForCausalLM(vllm_config=vllm_config)
++                )
++            model.set_aux_hidden_state_layers((0, 2, 3, 4))
++            reserve_aux_intermediate_tensor_slots(model)
++            inner = model.language_model.model if wrapped else model.model
++            assert (inner.start_layer, inner.end_layer) == (
++                (0, 2) if rank == 0 else (2, 4)
++            )
++            upstream_keys, local_keys = inner.aux_hidden_state_slot_keys()
++            assert upstream_keys == (() if rank == 0 else ("aux_hidden_states_0",))
++            assert local_keys == (("aux_hidden_states_0",) if rank == 0 else ())
++            slots = model.make_empty_intermediate_tensors(
++                1, torch.float32, torch.device("cpu")
++            )
++            expected_keys = {"hidden_states"}
++            if rank == 1:
++                expected_keys.add("aux_hidden_states_0")
++            assert set(slots.tensors) == expected_keys
++            if rank == 0:
++                assert not inner.layers[0].capture_aux_hidden_state
++                assert not inner.layers[1].capture_aux_hidden_state
++                # The first slot accepts a native-width embedding-shaped tensor.
++                packed = inner.pack_local_aux_hidden_states([torch.ones(1, 128)])
++                assert set(packed) == {"aux_hidden_states_0"}
++                torch.distributed.send(packed["aux_hidden_states_0"], dst=1)
++            else:
++                assert inner.layers[2].capture_aux_hidden_state
++                assert inner.layers[3].capture_aux_hidden_state
++                received = torch.empty(1, 128)
++                torch.distributed.recv(received, src=0)
++                incoming = IntermediateTensors(
++                    {
++                        "hidden_states": torch.zeros(1, 256),
++                        "aux_hidden_states_0": received,
++                    }
++                )
++                local = [torch.full((1, 128), value) for value in (2.0, 3.0, 4.0)]
++                assert set(inner.pack_local_aux_hidden_states(local)) == {
++                    "aux_hidden_states_1",
++                    "aux_hidden_states_2",
++                    "aux_hidden_states_3",
++                }
++                for index, state in enumerate(
++                    [incoming[key] for key in upstream_keys] + local, start=1
++                ):
++                    torch.testing.assert_close(
++                        state, torch.full((1, 128), float(index))
++                    )
++        finally:
++            cleanup_dist_env_and_memory()
++
++
++@pytest.mark.parametrize("wrapped", [False, True])
++def test_nvidia_qwen4_exp_relays_aux_slot_order_across_pp(
++    tmp_path,
++    wrapped: bool,
++) -> None:
++    """PP slot keys and synthetic tensors retain their order across ranks."""
++    _write_tiny_qwen4_exp_config(tmp_path, wrapped=wrapped)
++    mp.spawn(
++        _check_pp_aux_slots,
++        args=(str(tmp_path), get_open_port(), wrapped),
++        nprocs=2,
++    )
++
++
++def _check_pp_target_embedding(
++    rank: int,
++    model_path: str,
++    draft_path: str,
++    port: int,
++    wrapped: bool,
++    use_dflash: bool,
++) -> None:
++    vllm_config = _make_vllm_config(model_path, pp_size=2, wrapped=wrapped)
++    with set_current_vllm_config(vllm_config):
++        init_distributed_environment(
++            world_size=2,
++            rank=rank,
++            local_rank=rank,
++            distributed_init_method=f"tcp://127.0.0.1:{port}",
++            backend="gloo",
++        )
++        try:
++            initialize_model_parallel(pipeline_model_parallel_size=2, backend="gloo")
++            if use_dflash:
++                vllm_config.speculative_config = SpeculativeConfig(
++                    method="dflash",
++                    model=draft_path,
++                    num_speculative_tokens=2,
++                    target_model_config=vllm_config.model_config,
++                    target_parallel_config=vllm_config.parallel_config,
++                )
++                spec_config = vllm_config.speculative_config
++                assert spec_config.draft_model_config.may_use_target_embed
++            with torch.device("meta"):
++                model = (
++                    Qwen4ExpForConditionalGeneration(vllm_config=vllm_config)
++                    if wrapped
++                    else Qwen4ExpForCausalLM(vllm_config=vllm_config)
++                )
++            inner = model.language_model.model if wrapped else model.model
++            has_embedding = rank == 0 or use_dflash
++            assert (
++                isinstance(inner.embed_tokens, VocabParallelEmbedding) == has_embedding
++            )
++            assert isinstance(inner.embed_tokens, PPMissingLayer) != has_embedding
++        finally:
++            cleanup_dist_env_and_memory()
++
++
++@pytest.mark.parametrize("wrapped", [False, True])
++@pytest.mark.parametrize("use_dflash", [False, True])
++def test_nvidia_qwen4_exp_keeps_target_embedding_for_pp_dflash(
++    tmp_path, wrapped: bool, use_dflash: bool
++) -> None:
++    """The last PP rank supplies a shared embedding only when the draft needs it."""
++    _write_tiny_qwen4_exp_config(tmp_path, wrapped=wrapped)
++    draft_path = tmp_path / "draft"
++    Qwen3Config(
++        architectures=["DFlash2DraftModel"],
++        vocab_size=64,
++        hidden_size=128,
++        intermediate_size=32,
++        num_hidden_layers=1,
++        num_attention_heads=2,
++        num_key_value_heads=1,
++        dflash_config={"target_layer_ids": [0], "block_size": 2},
++    ).save_pretrained(draft_path)
++    mp.spawn(
++        _check_pp_target_embedding,
++        args=(str(tmp_path), str(draft_path), get_open_port(), wrapped, use_dflash),
++        nprocs=2,
++    )
++
++
++@pytest.mark.parametrize("method", ["dflash", "dspark"])
++@pytest.mark.parametrize("wrapped", [False, True])
++def test_qwen4_exp_admits_hidden_state_drafters(tmp_path, method, wrapped):
++    """The real target config admits the two trained hidden-state methods."""
++    _write_tiny_qwen4_exp_config(tmp_path, wrapped=wrapped)
++    target = _make_vllm_config(str(tmp_path), wrapped=wrapped)
++    draft_path = tmp_path / "draft"
++    Qwen3Config(
++        architectures=[
++            "DFlash2DraftModel" if method == "dflash" else "Qwen3DSparkModel"
++        ],
++        vocab_size=64,
++        hidden_size=128,
++        intermediate_size=32,
++        num_hidden_layers=1,
++        num_attention_heads=2,
++        num_key_value_heads=1,
++        dflash_config={"target_layer_ids": [0], "block_size": 2},
++    ).save_pretrained(draft_path)
++    speculative = SpeculativeConfig(
++        method=method,
++        model=str(draft_path),
++        num_speculative_tokens=2,
++        target_model_config=target.model_config,
++        target_parallel_config=target.parallel_config,
++    )
++    configured = replace(target, speculative_config=speculative)
++    Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(configured)
++    assert configured.speculative_config is not None
++    assert configured.speculative_config.method == method
++    assert configured.speculative_config.target_model_config is target.model_config
+diff --git a/vllm/model_executor/models/config.py b/vllm/model_executor/models/config.py
+index 4b32c756e26b..9d69c5d884bf 100644
+--- a/vllm/model_executor/models/config.py
++++ b/vllm/model_executor/models/config.py
+@@ -1373,12 +1373,14 @@ def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+         spec_config = vllm_config.speculative_config
+         if spec_config is not None and spec_config.method not in {
+             "mtp",
++            "dflash",
++            "dspark",
+             "ngram",
+             "ngram_gpu",
+         }:
+             raise NotImplementedError(
+-                "Qwen4Exp speculative decoding supports only its native MTP "
+-                "checkpoint and linear n-gram proposers"
++                "Qwen4Exp speculative decoding supports native MTP, DFlash, "
++                "DSpark, and linear n-gram proposers"
+             )
+ 
+ 
+diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
+index f705c9c76705..03761ec2fd15 100644
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Inference-only Qwen4Exp model."""
+ 
++from bisect import bisect_left
+ from collections.abc import Iterable
+ from itertools import islice
+ 
+@@ -32,10 +33,12 @@
+     VocabParallelEmbedding,
+ )
+ from vllm.model_executor.models.interfaces import (
++    EagleModelMixin,
+     HasInnerState,
+     IsHybrid,
+     MixtureOfExperts,
+     MultiModalEmbeddings,
++    SupportsEagle3,
+     SupportsHCSP,
+     SupportsLoRA,
+     SupportsMRoPE,
+@@ -68,6 +71,7 @@
+     make_layers,
+     maybe_fuse_shared_experts,
+     maybe_prefix,
++    spec_decode_needs_target_embed,
+ )
+ from vllm.models.common.ops.sequence_parallel import (
+     sp_all_gather,
+@@ -214,6 +218,7 @@ def __init__(
+         self.use_sequence_parallel = (
+             vllm_config.parallel_config.use_sequence_parallel_moe
+         )
++        self.capture_aux_hidden_state = False
+         self.ple: Qwen4ExpPLELayer | None = None
+         ple_layer_ids = config.ple_layer_ids
+         if (self.layer_idx + 1) in ple_layer_ids:
+@@ -292,6 +297,22 @@ def __init__(
+             prefix=maybe_prefix(prefix, "mlp_hyper_connection"),
+         )
+ 
++    def _hc_stream_mean(
++        self, hidden_states: torch.Tensor, positions: torch.Tensor
++    ) -> torch.Tensor:
++        """Average the completed multi-stream state over its HC streams.
++
++        This is the output of the previous decoder layer at native width,
++        which is what EAGLE3/DFlash drafters trained on HC targets consume.
++        """
++        attn_hc = self.attn_hyper_connection
++        state = hidden_states.unflatten(-1, (attn_hc.hc_count, attn_hc.hidden_size))
++        state = state.mean(dim=-2)
++        if self.use_hc_sequence_parallel:
++            # Positions retain the full token axis for both text and MRoPE inputs.
++            state = sp_all_gather(state)[: positions.shape[-1]]
++        return state
++
+     def forward(
+         self,
+         hidden_states: torch.Tensor,
+@@ -302,10 +323,14 @@ def forward(
+         input_ids: torch.Tensor | None,
+         query_start_loc: torch.Tensor | None,
+         ngram_context: torch.Tensor | None,
+-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    ) -> (
++        tuple[torch.Tensor, torch.Tensor, torch.Tensor]
++        | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
++    ):
+         if prev_block_output is None:
+             assert prev_injection is None
+         attn_hc = self.attn_hyper_connection
++        aux_hidden_state = None
+         if self.ple is not None:
+             # PLE adds directly to the multi-stream state, so pending HC state
+             # must be materialized before the addition.
+@@ -314,6 +339,9 @@ def forward(
+                     hidden_states, prev_block_output, prev_injection
+                 )
+                 prev_block_output = prev_injection = None
++            if self.capture_aux_hidden_state:
++                # Capture the previous layer's output, before this layer's PLE.
++                aux_hidden_state = self._hc_stream_mean(hidden_states, positions)
+ 
+             if input_ids is None or query_start_loc is None or ngram_context is None:
+                 raise RuntimeError("PLE inputs were not prepared")
+@@ -331,6 +359,8 @@ def forward(
+             )
+         else:
+             hidden_states, block_input, injection = attn_hc.mix(hidden_states)
++        if self.capture_aux_hidden_state and aux_hidden_state is None:
++            aux_hidden_state = self._hc_stream_mean(hidden_states, positions)
+ 
+         if self.use_hc_sequence_parallel:
+             # Positions retain the full token axis for both text and MRoPE inputs.
+@@ -365,6 +395,8 @@ def forward(
+                 mlp_out = (
+                     sp_reduce_scatter(mlp_out) if reduce_output else sp_shard(mlp_out)
+                 )
++        if aux_hidden_state is not None:
++            return hidden_states, mlp_out, injection, aux_hidden_state
+         return hidden_states, mlp_out, injection
+ 
+ 
+@@ -418,7 +450,8 @@ def update_physical_experts_metadata(
+             moe.experts.update_expert_map()
+ 
+ 
+-class Qwen4ExpModel(nn.Module):
++class Qwen4ExpModel(nn.Module, EagleModelMixin):
++    supports_aux_hidden_states_over_pp = True
+     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
+ 
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+@@ -452,7 +485,9 @@ def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+         else:
+             self.topk_indices_buffer = None
+         self.embed_tokens: VocabParallelEmbedding | PPMissingLayer
+-        if get_pp_group().is_first_rank:
++        if get_pp_group().is_first_rank or (
++            get_pp_group().is_last_rank and spec_decode_needs_target_embed(vllm_config)
++        ):
+             self.embed_tokens = VocabParallelEmbedding(
+                 self.vocab_size, config.hidden_size
+             )
+@@ -519,6 +554,45 @@ def get_layer(prefix: str) -> Qwen4ExpDecoderLayer:
+         else:
+             self._mtp_hidden_buffer = None
+ 
++    def _cache_aux_pp_layout(self) -> None:
++        from vllm.distributed.parallel_state import model_parallel_is_initialized
++
++        if not model_parallel_is_initialized():
++            return
++        pp = get_pp_group()
++        if pp.world_size < 2 or pp.is_first_rank:
++            return
++        # Qwen4Exp captures aux layer L (the output of layer L - 1) on the
++        # stage owning layer L.
++        self._aux_slot_base_cached = bisect_left(
++            self.aux_hidden_state_layers, self.start_layer
++        )
++
++    def aux_hidden_state_slot_keys(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
++        pp = get_pp_group()
++        if pp.world_size < 2:
++            return (), ()
++        base = self._aux_slot_base_cached
++        end = (
++            base
++            if pp.is_last_rank
++            else bisect_left(self.aux_hidden_state_layers, self.end_layer)
++        )
++        key = self.AUX_HIDDEN_STATE_KEY
++        return (
++            tuple(f"{key}{i}" for i in range(base)),
++            tuple(f"{key}{i}" for i in range(base, end)),
++        )
++
++    def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
++        if any(layer < 0 or layer > self.config.num_hidden_layers for layer in layers):
++            raise ValueError("Qwen4Exp auxiliary layers must be valid layer indices")
++        super()._set_aux_hidden_state_layers(layers)
++        for layer_idx in range(self.start_layer, self.end_layer):
++            self.layers[layer_idx].capture_aux_hidden_state = (
++                layer_idx > 0 and layer_idx in self.aux_hidden_state_layers
++            )
++
+     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+         return self.embed_tokens(input_ids)
+ 
+@@ -546,7 +620,8 @@ def forward(
+         query_start_loc: torch.Tensor | None = None,
+         ngram_context: torch.Tensor | None = None,
+         deepstack_input_embeds: IntermediateTensors | None = None,
+-    ) -> torch.Tensor | IntermediateTensors:
++    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
++        aux_hidden_states: list[torch.Tensor] = []
+         if get_pp_group().is_first_rank:
+             if inputs_embeds is not None:
+                 hidden_states = inputs_embeds
+@@ -554,6 +629,9 @@ def forward(
+                 if input_ids is None:
+                     raise ValueError("input_ids or inputs_embeds is required")
+                 hidden_states = self.embed_input_ids(input_ids)
++            # Aux layer 0 denotes the embedding output, before HC expansion.
++            if 0 in self.aux_hidden_state_layers:
++                aux_hidden_states.append(hidden_states)
+             if self.use_hc_sequence_parallel:
+                 if (
+                     self.use_sequence_parallel
+@@ -594,7 +672,7 @@ def forward(
+                     query_start_loc,
+                     ngram_context,
+                 )
+-            hidden_states, block_output, injection = layer(
++            layer_output = layer(
+                 hidden_states=hidden_states,
+                 prev_block_output=block_output,
+                 prev_injection=injection,
+@@ -603,6 +681,11 @@ def forward(
+                 query_start_loc=query_start_loc,
+                 ngram_context=ngram_context,
+             )
++            if layer_idx > 0 and layer_idx in self.aux_hidden_state_layers:
++                hidden_states, block_output, injection, aux_hidden_state = layer_output
++                aux_hidden_states.append(aux_hidden_state)
++            else:
++                hidden_states, block_output, injection = layer_output
+             if deepstack_input_embeds is not None and layer_idx < len(
+                 deepstack_input_embeds
+             ):
+@@ -636,7 +719,12 @@ def forward(
+                 hidden_states = last_layer.mlp_hyper_connection.combine(
+                     hidden_states, block_output, injection
+                 )
+-            return IntermediateTensors({"hidden_states": hidden_states})
++            return IntermediateTensors(
++                {
++                    "hidden_states": hidden_states,
++                    **self.pack_local_aux_hidden_states(aux_hidden_states),
++                }
++            )
+ 
+         # The final mixer consumes the last pending combine and returns both
+         # the sampled single stream and the materialized multi-stream state.
+@@ -669,6 +757,18 @@ def forward(
+             # this tensor is needed by the final mixer regardless).
+             num_tokens = multi_hidden.shape[0]
+             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
++        # A drafter tapping the last decoder layer reads its completed output,
++        # averaged over the HC streams like the per-layer captures.
++        if self.config.num_hidden_layers in self.aux_hidden_state_layers:
++            final_state = multi_hidden.unflatten(
++                -1, (self.config.hc_count, self.config.hidden_size)
++            ).mean(dim=-2)
++            if self.use_hc_sequence_parallel and self._mtp_hidden_buffer is None:
++                # multi_hidden is gathered above only when MTP needs it.
++                final_state = sp_all_gather(final_state)[:full_num_tokens]
++            aux_hidden_states.append(final_state)
++        if aux_hidden_states:
++            return sample_hidden_states, aux_hidden_states
+         return sample_hidden_states
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+@@ -722,6 +822,7 @@ class Qwen4ExpForCausalLM(
+     SupportsLoRA,
+     SupportsMRoPE,
+     SupportsPP,
++    SupportsEagle3,
+     Qwen4ExpMixtureOfExperts,
+     IsHybrid,
+ ):
+@@ -795,7 +896,7 @@ def forward(
+         intermediate_tensors: IntermediateTensors | None = None,
+         inputs_embeds: torch.Tensor | None = None,
+         **kwargs: object,
+-    ) -> torch.Tensor | IntermediateTensors:
++    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+         # Forward kwargs unchanged so the runner's _maybe_add_ngram_kwargs
+         # path (query_start_loc / ngram_context) reaches Qwen4ExpModel.
+         return self.model(
+@@ -1122,7 +1223,7 @@ def forward(
+         intermediate_tensors: IntermediateTensors | None = None,
+         inputs_embeds: torch.Tensor | None = None,
+         **kwargs: object,
+-    ) -> torch.Tensor | IntermediateTensors:
++    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+         if intermediate_tensors is not None:
+             inputs_embeds = None
+         if inputs_embeds is not None and get_pp_group().is_first_rank:

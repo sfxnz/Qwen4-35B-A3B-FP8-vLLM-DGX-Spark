@@ -1,0 +1,8 @@
+.run-state/
+__pycache__/
+*.pyc
+*.log
+*.nsys-rep
+*.sqlite
+*.ncu-rep
+.DS_Store

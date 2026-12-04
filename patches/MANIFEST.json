@@ -1,0 +1,79 @@
+{
+  "base_image": {
+    "tag": "vllm/vllm-openai:qwen4-arm64-cu132",
+    "digest": "sha256:d835af2c76ac370346ada7d8e8e61152fbf0a401b03f7732be3039fb49951d67",
+    "image_id": "b20a53a612d5",
+    "vllm_version": "0.1.dev26393+gf247de72b",
+    "pytorch": "2.14.0+cu132",
+    "triton": "3.8.0",
+    "flashinfer": "0.7.6",
+    "humming": "0.1.20",
+    "license": "Apache-2.0"
+  },
+  "upstream_prs": [
+    {
+      "pr": 71659,
+      "title": "[Model] Add Qwen4 MoE",
+      "url": "https://github.com/vllm-project/vllm/pull/71659",
+      "author": "gau-nernst",
+      "head_sha": "90d317c06a31765c1ab8326ac1afe60533be01a4",
+      "merge_sha": "937ab3837e9b19af5e79681c800e3c2edd3920e5",
+      "license": "Apache-2.0 (includes MIT flash-linear-attention notice)",
+      "status_in_base_image": "already_present",
+      "local_diff": "patches/upstream/pr_71659.diff"
+    },
+    {
+      "pr": 66787,
+      "title": "[Model] Capture Qwen4Exp auxiliary states for PP speculative decoding",
+      "url": "https://github.com/vllm-project/vllm/pull/66787",
+      "author": "mercant1982 (integrating Harry-2546 and Lucky-Lodhi2004 #56295)",
+      "head_sha": "1f302c195e1e",
+      "license": "Apache-2.0",
+      "status_in_base_image": "missing",
+      "applied_patch": "patches/bringup/0001-pr66787-qwen4-dflash2-aux-capture.patch",
+      "local_diff": "patches/upstream/pr_66787.diff"
+    },
+    {
+      "pr": 71874,
+      "title": "[Spec Decode] DFlash: no KV slot for a query position past the context limit",
+      "url": "https://github.com/vllm-project/vllm/pull/71874",
+      "author": "askliar",
+      "head_sha": "c76f021ca565bd8e51312c78b5eb091d19d899fe",
+      "license": "Apache-2.0",
+      "status_in_base_image": "missing",
+      "applied_patch": "patches/bringup/0002-pr71874-dflash-context-limit-slot.patch",
+      "local_diff": "patches/upstream/pr_71874.diff"
+    },
+    {
+      "pr": 71743,
+      "title": "[Spec Decode] Quantized draft lm_head for DFlash2",
+      "url": "https://github.com/vllm-project/vllm/pull/71743",
+      "author": "yeh-sudo",
+      "head_sha": "663f7aae72508004cd75228145adb0a7f700fbb6",
+      "license": "Apache-2.0",
+      "status_in_base_image": "missing",
+      "applied_patch": "patches/bringup/0003-pr71743-dflash2-draft-lm-head-quant.patch",
+      "local_diff": "patches/upstream/pr_71743.diff"
+    },
+    {
+      "pr": 71367,
+      "title": "[Perf][MoE] Prefer Triton for block-FP8 experts on SM120 family",
+      "url": "https://github.com/vllm-project/vllm/pull/71367",
+      "author": "positive666",
+      "head_sha": "d0da5f848a81ef89343da08228084bdb5e0520b6",
+      "license": "Apache-2.0",
+      "status_in_base_image": "missing (testable via --moe-backend triton; patch staged for Tier 1)",
+      "local_diff": "patches/upstream/pr_71367.diff"
+    },
+    {
+      "pr": 71185,
+      "title": "[Spec Decode] Add DMTP: native MTP first token + DFlash2 block drafting",
+      "url": "https://github.com/vllm-project/vllm/pull/71185",
+      "author": "cuihangbin",
+      "head_sha": "dba1f1c68827ed2b3cf51079f0a02f06eae6856f",
+      "license": "Apache-2.0",
+      "status_in_base_image": "missing (qwen3_dmtp only; Qwen4 HC/MRoPE draft requires extension)",
+      "local_diff": "patches/upstream/pr_71185.diff"
+    }
+  ]
+}

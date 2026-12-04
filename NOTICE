@@ -1,0 +1,72 @@
+NOTICE
+======
+
+This recipe packages serving scripts, benchmark tooling, and minimal patches for
+serving Qwen/Qwen4-35B-A3B-FP8 with vLLM on 1x NVIDIA DGX Spark (GB10, sm_121).
+
+Upstream Components and Attributions
+------------------------------------
+
+1. Qwen/Qwen4-35B-A3B-FP8 (Target Model Weights)
+   - Repository: https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8
+   - Pinned Revision: 4d35041fcd017a5608bd83bb65388757919d029c
+   - License: Apache-2.0 (Copyright 2026 Alibaba Cloud)
+
+2. vLLM (Serving Engine and Base Docker Image)
+   - Repository: https://github.com/vllm-project/vllm
+   - Base Image: vllm/vllm-openai:qwen4-arm64-cu132
+   - Digest: sha256:d835af2c76ac370346ada7d8e8e61152fbf0a401b03f7732be3039fb49951d67
+   - Version: 0.1.dev26393+gf247de72b
+   - License: Apache-2.0 (Copyright contributors to the vLLM project)
+
+3. Upstream vLLM Pull Requests Used or Adapted (all Apache-2.0):
+   - PR #71659 ([Model] Add Qwen4 MoE) by gau-nernst
+     URL: https://github.com/vllm-project/vllm/pull/71659
+     Head SHA: 90d317c06a31765c1ab8326ac1afe60533be01a4 (merged at 937ab3837e9b)
+     Note: Includes third-party flash-linear-attention ops (MIT License).
+     Status: Included in base image.
+   - PR #66787 ([Model] Capture Qwen4Exp auxiliary states for PP speculative decoding)
+     by mercant1982, integrating work by Harry-2546 and Lucky-Lodhi2004 (PR #56295)
+     URL: https://github.com/vllm-project/vllm/pull/66787
+     Pinned SHA: 1f302c195e1e
+     Adapted in: patches/bringup/0001-pr66787-qwen4-dflash2-aux-capture.patch
+   - PR #71874 ([Spec Decode] DFlash: no KV slot for a query position past the context limit)
+     by askliar
+     URL: https://github.com/vllm-project/vllm/pull/71874
+     Pinned SHA: c76f021ca565bd8e51312c78b5eb091d19d899fe
+     Applied in: patches/bringup/0002-pr71874-dflash-context-limit-slot.patch
+   - PR #71743 ([Spec Decode] Quantized draft lm_head for DFlash2)
+     by yeh-sudo
+     URL: https://github.com/vllm-project/vllm/pull/71743
+     Pinned SHA: 663f7aae72508004cd75228145adb0a7f700fbb6
+     Applied in: patches/bringup/0003-pr71743-dflash2-draft-lm-head-quant.patch
+   - PR #71367 ([Perf][MoE] Prefer Triton for block-FP8 experts on SM120 family)
+     by positive666
+     URL: https://github.com/vllm-project/vllm/pull/71367
+     Pinned SHA: d0da5f848a81ef89343da08228084bdb5e0520b6
+     Staged in: patches/upstream/pr_71367.diff
+   - PR #71760 ([Recipe] Qwen4-35B-A3B: add DGX Spark (GB10))
+     by kihan-lee
+     URL: https://github.com/vllm-project/vllm/pull/71760
+     Inspiration for GB10 FP8 KV cache and ready timeout defaults.
+
+4. Speculative Drafters (License Status Noted Explicitly):
+   - Piggy12/Qwen4-35B-A3B-dmtp (Apache-2.0)
+     URL: https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp
+     Pinned Revision: dfa64aaed366e4e7082ab7959e0b1bd47c29d3fe
+     Reference runtime: https://github.com/Sylvan820/sglang-dmtp (Apache-2.0)
+   - RadixArk/Qwen4-35B-A3B-Dflash2 (LICENSE UNDECLARED - INTERNAL BENCHMARK ONLY)
+     URL: https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2
+     Pinned Revision: cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7
+     WARNING: As of 2026-12-04, no license is declared in this repository
+     (HF Discussion #1 unanswered). Do not publish a recipe depending on this
+     checkpoint unless RadixArk declares a compatible license or the user
+     explicitly approves.
+
+5. Inspirations and Prior Art:
+   - vLLM Issue #56088 by seanphan (PixelML/deepspec-qwen38-flash-next) for
+     documenting Qwen4Exp DFlash blockers on DGX Spark.
+   - sgl-project/sglang (Apache-2.0) and Sylvan820/sglang-dmtp (Apache-2.0)
+     for documenting Qwen4 hyper-connection post-mix auxiliary feature taps.
+
+Zero AGPL-3.0 code is included in this repository.

@@ -1,0 +1,136 @@
+diff --git a/docs/features/quantization/llm_compressor/fp8.md b/docs/features/quantization/llm_compressor/fp8.md
+index e561700df375..515227e42202 100644
+--- a/docs/features/quantization/llm_compressor/fp8.md
++++ b/docs/features/quantization/llm_compressor/fp8.md
+@@ -29,7 +29,11 @@ The FP8 types typically supported in hardware have two distinct representations,
+     `--linear-backend cutlass`.
+ 
+     `--linear-backend` only affects quantized linear layers; MoE experts
+-    use the separate `--moe-backend`. An explicit backend that is not
++    use the separate `--moe-backend`. For block-FP8 experts, `auto` prefers
++    Triton on Hopper and the SM120 family (RTX PRO 6000 / DGX Spark) — with
++    FlashInfer CUTLASS first on expert-parallel Hopper — and the default
++    order elsewhere; on SM120, DeepGEMM would convert the scales to E8M0 to
++    run its MXFP8-shaped grouped GEMM. An explicit backend that is not
+     supported on your hardware raises an error rather than falling back.
+     The full list is documented under
+     [`KernelConfig`](../../../cli/serve.md#kernelconfig) in the CLI
+diff --git a/tests/kernels/moe/test_moe_kernel_oracle.py b/tests/kernels/moe/test_moe_kernel_oracle.py
+index 014544b585ad..7d0735681b7a 100644
+--- a/tests/kernels/moe/test_moe_kernel_oracle.py
++++ b/tests/kernels/moe/test_moe_kernel_oracle.py
+@@ -533,6 +533,82 @@ def oot_backends(monkeypatch):
+     return backends
+ 
+ 
++class _BlockFp8Platform:
++    """Platform stub for `_get_priority_backends`: CUDA on one capability."""
++
++    def __init__(self, capability: int) -> None:
++        self.capability = capability
++
++    def is_cuda(self) -> bool:
++        return True
++
++    def is_xpu(self) -> bool:
++        return False
++
++    def is_cpu(self) -> bool:
++        return False
++
++    def get_device_capability(self, device_id: int = 0):
++        capability = self.capability
++
++        class _Cap:
++            def to_int(self) -> int:
++                return capability
++
++        return _Cap()
++
++    def is_device_capability(self, capability: int, device_id: int = 0) -> bool:
++        target = (capability // 10, capability % 10)
++        return (self.capability // 10, self.capability % 10) == target
++
++    def is_device_capability_family(self, capability: int, device_id: int = 0) -> bool:
++        return self.capability // 10 == capability // 10
++
++
++@pytest.mark.parametrize(
++    ("capability", "ep_size", "expected"),
++    [
++        (90, 1, Fp8MoeBackend.TRITON),
++        (90, 8, Fp8MoeBackend.FLASHINFER_CUTLASS),
++        # SM120 family: Triton wins even with EP, since FI CUTLASS has no
++        # 128x128 block-weight kernel there and DeepGEMM's MXFP8-shaped
++        # grouped GEMM is slower at decode.
++        (120, 1, Fp8MoeBackend.TRITON),
++        (120, 8, Fp8MoeBackend.TRITON),
++    ],
++)
++def test_fp8_block_quant_priority_frontends(capability, ep_size, expected, monkeypatch):
++    """Block-FP8 MoE prefers Triton (TP) / FI CUTLASS (EP, Hopper only) on
++    Hopper and SM120 family; other CUDA architectures keep the default
++    DeepGEMM-over-Triton order."""
++    monkeypatch.setattr(fp8_oracle, "current_platform", _BlockFp8Platform(capability))
++    moe_config = make_dummy_moe_config()
++    moe_config.moe_parallel_config.ep_size = ep_size
++    backends = fp8_oracle._get_priority_backends(
++        moe_config, kFp8Static128BlockSym, kFp8Dynamic128Sym
++    )
++    assert backends[0] is expected
++
++
++@pytest.mark.parametrize(
++    ("capability", "weight_key", "activation_key"),
++    [
++        # Family 100 keeps the default order.
++        (100, kFp8Static128BlockSym, kFp8Dynamic128Sym),
++        # The rule only matches block-FP8 weights over dynamic 128 activations.
++        (120, kFp8StaticTensorSym, kFp8Dynamic128Sym),
++        (120, kFp8Static128BlockSym, kFp8DynamicTokenSym),
++    ],
++)
++def test_fp8_block_quant_priority_not_applied(
++    capability, weight_key, activation_key, monkeypatch
++):
++    moe_config = make_dummy_moe_config()
++    monkeypatch.setattr(fp8_oracle, "current_platform", _BlockFp8Platform(capability))
++    backends = fp8_oracle._get_priority_backends(moe_config, weight_key, activation_key)
++    assert backends.index(Fp8MoeBackend.DEEPGEMM) < backends.index(Fp8MoeBackend.TRITON)
++
++
+ def _select_fp8(moe_backend, weight_key=kFp8Static128BlockSym):
+     config = make_dummy_moe_config()
+     config.moe_backend = moe_backend
+diff --git a/vllm/model_executor/layers/fused_moe/oracle/fp8.py b/vllm/model_executor/layers/fused_moe/oracle/fp8.py
+index b126123dfc95..65fb5506003e 100644
+--- a/vllm/model_executor/layers/fused_moe/oracle/fp8.py
++++ b/vllm/model_executor/layers/fused_moe/oracle/fp8.py
+@@ -125,14 +125,24 @@ def _move_to_front(backends: list[Fp8MoeBackend], backend: Fp8MoeBackend) -> Non
+     ):
+         _move_to_front(_AVAILABLE_BACKENDS, Fp8MoeBackend.FLASHINFER_TRTLLM)
+ 
+-    # On Hopper for Block Fp8, prefer Triton for TP and FI CUTLASS for EP.
++    # On Hopper and the SM120 family (RTX PRO 6000 / DGX Spark) for Block
++    # Fp8, prefer Triton: on SM120 DeepGEMM only runs after converting the
++    # scales to E8M0 (its MXFP8-shaped grouped GEMM) and decodes slower than
++    # Triton even with Triton's default config; FI CUTLASS supports EP
++    # deployments but has no 128x128 block-weight kernel on SM120 family.
+     if (
+         current_platform.is_cuda()
+-        and current_platform.is_device_capability(90)
++        and (
++            current_platform.is_device_capability(90)
++            or current_platform.is_device_capability_family(120)
++        )
+         and activation_key == kFp8Dynamic128Sym
+         and weight_key == kFp8Static128BlockSym
+     ):
+-        if moe_config.moe_parallel_config.ep_size > 1:
++        if (
++            moe_config.moe_parallel_config.ep_size > 1
++            and current_platform.is_device_capability(90)
++        ):
+             _move_to_front(_AVAILABLE_BACKENDS, Fp8MoeBackend.FLASHINFER_CUTLASS)
+         else:
+             _move_to_front(_AVAILABLE_BACKENDS, Fp8MoeBackend.TRITON)

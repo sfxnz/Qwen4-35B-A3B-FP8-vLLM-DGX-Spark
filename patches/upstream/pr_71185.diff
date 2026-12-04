@@ -1,0 +1,1460 @@
+diff --git a/docs/features/speculative_decoding/README.md b/docs/features/speculative_decoding/README.md
+index 4b7c46b558d1..f9a4d7dc887b 100644
+--- a/docs/features/speculative_decoding/README.md
++++ b/docs/features/speculative_decoding/README.md
+@@ -12,6 +12,7 @@ vLLM supports a variety of methods of speculative decoding. Model-based methods
+ - [LiLiCorr](lilicorr.md)
+ - [DSpine](#dspine)
+ - [Multi-Token Prediction (MTP)](mtp.md)
++- [DMTP (native MTP + DFlash2)](dmtp.md)
+ - [DFly](dfly.md)
+ - [Draft Model](draft_model.md)
+ - [N-Gram](n_gram.md)
+diff --git a/docs/features/speculative_decoding/dmtp.md b/docs/features/speculative_decoding/dmtp.md
+new file mode 100644
+index 000000000000..a241f6cfcaee
+--- /dev/null
++++ b/docs/features/speculative_decoding/dmtp.md
+@@ -0,0 +1,38 @@
++# DMTP
++
++DMTP drafts with two models: the target's native multi-token prediction (MTP)
++layer proposes the first token, T1, and a DFlash2 block drafter proposes the
++next six in one pass. The drafter sees `[A, T1, MASK x 6]`, where `A` is the
++last emitted token, and adds a learned residual of the MTP hidden state that
++predicted T1 to T1's input embedding. The DFlash2 candidate selector starts its
++walk from T1. The target verifies all seven proposals.
++
++See the [DMTP paper](https://arxiv.org/abs/2611.37561) and
++[RFC #69895](https://github.com/vllm-project/vllm/issues/69895).
++
++## Usage
++
++DMTP needs a target with a native MTP layer that shares its embeddings
++(Qwen3.5/3.6) and a DMTP draft checkpoint (`DFlash2T1ResidualDraftModel`), such
++as [`Piggy12/Qwen3.6-27B-DMTP`](https://huggingface.co/Piggy12/Qwen3.6-27B-DMTP)
++for `Qwen/Qwen3.6-27B`:
++
++```bash
++vllm serve Qwen/Qwen3.6-27B --language-model-only \
++    --max-model-len 3072 --no-enable-prefix-caching --no-async-scheduling \
++    --speculative-config '{"method": "dmtp", "model": "Piggy12/Qwen3.6-27B-DMTP", "num_speculative_tokens": 7}'
++```
++
++The native MTP weights (`mtp.*`) are read from the target checkpoint, which
++must be an indexed safetensors export.
++
++## Limitations
++
++- `num_speculative_tokens` must be 7 (one MTP and six DFlash2 proposals).
++- Drafting is greedy (`draft_sample_method: greedy`). Random requests fall
++  back to target-only acceptance; this has not been benchmarked yet.
++- Prefix caching, async scheduling, data parallelism and decode context
++  parallelism are not supported.
++- The native MTP layer keeps its own KV cache outside vLLM's KV cache manager,
++  sized from `max_num_seqs` and `max_model_len`, and runs outside CUDA graphs.
++- The released draft was trained with a 3072-token context.
+diff --git a/tests/models/registry.py b/tests/models/registry.py
+index 28c2d094806e..965b84ab82e5 100644
+--- a/tests/models/registry.py
++++ b/tests/models/registry.py
+@@ -1553,6 +1553,16 @@ def check_available_online(
+         is_available_online=False,
+         use_original_num_layers=True,
+     ),
++    "DFlash2T1ResidualDraftModel": _HfExamplesInfo(
++        "Qwen/Qwen3.6-27B",
++        speculative_model="Piggy12/Qwen3.6-27B-DMTP",
++        speculative_method="dmtp",
++        num_speculative_tokens=7,
++        is_available_online=False,
++        use_original_num_layers=True,
++        max_model_len=3072,
++        max_num_seqs=16,
++    ),
+     "DFlashLagunaForCausalLM": _HfExamplesInfo(
+         "poolside/Laguna-XS-2.1-NVFP4",
+         speculative_model="poolside/Laguna-XS-2.1-DFlash-NVFP4",
+diff --git a/tests/v1/e2e/spec_decode/test_dmtp.py b/tests/v1/e2e/spec_decode/test_dmtp.py
+new file mode 100644
+index 000000000000..794deae0cbbd
+--- /dev/null
++++ b/tests/v1/e2e/spec_decode/test_dmtp.py
+@@ -0,0 +1,90 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""DMTP (native MTP + DFlash2) against target-only greedy decoding."""
++
++import os
++
++import pytest
++
++from tests.models.utils import check_logprobs_close
++from vllm import SamplingParams
++from vllm.platforms import current_platform
++
++from .utils import compute_acceptance_len, get_test_prompts
++
++# The DMTP draft is not in the vllm-project HF organization yet, so CI cannot
++# run this test; point these at local copies to run it.
++TARGET = os.environ.get("DMTP_TARGET")
++DRAFT = os.environ.get("DMTP_DRAFT")
++
++pytestmark = [
++    pytest.mark.skipif(not current_platform.is_cuda(), reason="DMTP needs CUDA"),
++    pytest.mark.skipif(not (TARGET and DRAFT), reason="set DMTP_TARGET and DMTP_DRAFT"),
++]
++
++ENGINE_ARGS = dict(
++    max_model_len=3072,
++    max_num_seqs=16,
++    enable_prefix_caching=False,
++    async_scheduling=False,
++    language_model_only=True,
++    enable_chunked_prefill=True,
++    disable_log_stats=False,
++)
++SAMPLING = SamplingParams(temperature=0, max_tokens=128, logprobs=5)
++
++
++def _generate(llm, prompts):
++    outputs = llm.chat(
++        prompts, SAMPLING, chat_template_kwargs={"enable_thinking": False}
++    )
++    return [
++        (list(o.outputs[0].token_ids), o.outputs[0].text, o.outputs[0].logprobs)
++        for o in outputs
++    ]
++
++
++@pytest.fixture(scope="module")
++def prompts():
++    return get_test_prompts(mm_enabled=False, num_prompts=32)
++
++
++@pytest.fixture(scope="module")
++def reference(prompts, vllm_runner):
++    with vllm_runner(TARGET, **ENGINE_ARGS) as runner:
++        return _generate(runner.llm, prompts)
++
++
++@pytest.mark.parametrize(
++    "engine_args",
++    [
++        {},
++        # Prompts are split over several steps while other requests verify.
++        {"enforce_eager": True, "max_num_batched_tokens": 64},
++    ],
++    ids=["cuda_graph", "eager_chunked_prefill"],
++)
++def test_dmtp_matches_target_greedy(engine_args, prompts, reference, vllm_runner):
++    speculative_config = {
++        "method": "dmtp",
++        "model": DRAFT,
++        "num_speculative_tokens": 7,
++    }
++    with vllm_runner(
++        TARGET,
++        speculative_config=speculative_config,
++        **(ENGINE_ARGS | engine_args),
++    ) as runner:
++        before = runner.llm.get_metrics()
++        outputs = _generate(runner.llm, prompts)
++        acceptance_len = compute_acceptance_len(runner.llm.get_metrics(), before)
++
++    check_logprobs_close(
++        outputs_0_lst=reference,
++        outputs_1_lst=outputs,
++        name_0="target",
++        name_1="dmtp",
++    )
++    # T1 from the native MTP head and T2..T7 anchored on it: a misaligned
++    # native KV or selector anchor collapses acceptance well below this.
++    assert acceptance_len > 4.0, acceptance_len
+diff --git a/tests/v1/spec_decode/test_dmtp.py b/tests/v1/spec_decode/test_dmtp.py
+new file mode 100644
+index 000000000000..a92a7bd40674
+--- /dev/null
++++ b/tests/v1/spec_decode/test_dmtp.py
+@@ -0,0 +1,357 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""DMTP: the T1 residual, the selector walk and the native MTP layer."""
++
++import pytest
++import torch
++import torch.nn.functional as F
++
++from vllm.model_executor.models.qwen3_dmtp import MTPT1Residual
++from vllm.platforms import current_platform
++from vllm.v1.worker.gpu.spec_decode.dmtp.native_mtp import (
++    NATIVE_BLOCK_SIZE,
++    NativeMTP,
++    NativeMTPLayer,
++)
++from vllm.v1.worker.gpu.spec_decode.dmtp.speculator import greedy_selector_walk
++
++transformers_qwen3_5 = pytest.importorskip(
++    "transformers.models.qwen3_5.modeling_qwen3_5"
++)
++from transformers.models.qwen3_5.configuration_qwen3_5 import (  # noqa: E402
++    Qwen3_5TextConfig,
++)
++
++requires_cuda = pytest.mark.skipif(
++    not current_platform.is_cuda(), reason="paged flash-attn needs CUDA"
++)
++
++HIDDEN = 256
++VOCAB = 1000
++
++
++def test_t1_residual_matches_checkpoint_reference():
++    """Matches `mtp_t1_residual.py` shipped with the DMTP checkpoint."""
++    torch.manual_seed(0)
++    residual = MTPT1Residual(HIDDEN, 16, 1e-6, torch.float32)
++    torch.nn.init.normal_(residual.down.weight, std=0.1)
++    torch.nn.init.normal_(residual.up.weight, std=0.1)
++    hidden = torch.randn(3, HIDDEN)
++
++    normalized = hidden * hidden.square().mean(-1, keepdim=True).add(1e-6).rsqrt()
++    expected = F.linear(
++        F.silu(F.linear(normalized, residual.down.weight)), residual.up.weight
++    )
++    with torch.no_grad():
++        torch.testing.assert_close(residual(hidden), expected)
++
++
++def test_greedy_selector_walk_follows_winning_edges():
++    torch.manual_seed(0)
++    num_reqs, num_steps, top_k = 4, 6, 5
++    candidate_ids = torch.randint(0, VOCAB, (num_reqs, num_steps, top_k))
++    scores = torch.randn(num_reqs, num_steps, top_k, top_k)
++
++    tokens = greedy_selector_walk(candidate_ids, scores)
++
++    for req in range(num_reqs):
++        previous = 0
++        for step in range(num_steps):
++            previous = int(scores[req, step, previous].argmax())
++            assert tokens[req, step] == candidate_ids[req, step, previous]
++
++
++def _text_config() -> Qwen3_5TextConfig:
++    return Qwen3_5TextConfig(
++        vocab_size=VOCAB,
++        hidden_size=HIDDEN,
++        intermediate_size=512,
++        num_hidden_layers=1,
++        num_attention_heads=4,
++        num_key_value_heads=2,
++        head_dim=128,
++        rms_norm_eps=1e-6,
++        layer_types=["full_attention"],
++        rope_parameters={
++            "rope_type": "default",
++            "rope_theta": 1e7,
++            "partial_rotary_factor": 0.25,
++        },
++    )
++
++
++def _native_mtp(device, max_num_reqs=6, max_num_tokens=512, seed=0) -> NativeMTP:
++    torch.manual_seed(seed)
++    with torch.device(device):
++        layer = NativeMTPLayer(_text_config(), torch.bfloat16).eval()
++    for param in layer.parameters():
++        param.data.normal_(0, 0.02 if param.dim() == 1 else 0.05)
++    return NativeMTP(layer, max_num_reqs, max_num_tokens, max_model_len=256)
++
++
++def test_native_prepare_pairs_rows_with_successors():
++    """Row i pairs with token i + 1; the last accepted row takes the verifier's
++    token, and rejected rows write no KV."""
++    native = _native_mtp("cpu")
++    stride = native.blocks_per_req * NATIVE_BLOCK_SIZE
++    # Request 0 (slot 3): a verify block at positions 10..17, 3 rows accepted.
++    # Request 1 (slot 0): a chunked-prefill chunk at positions 0..4.
++    input_ids = torch.tensor(
++        [100, 101, 102, 103, 104, 105, 106, 107, 200, 201, 202, 203, 204]
++    )
++    positions = torch.tensor(list(range(10, 18)) + list(range(5)))
++    hidden = torch.randn(13, HIDDEN, dtype=torch.bfloat16)
++    last_sampled = torch.zeros(6, dtype=torch.int64)
++    last_sampled[3] = 999
++    next_prefill = torch.zeros(6, dtype=torch.int64)
++    next_prefill[0] = 205
++
++    native.prepare(
++        input_ids,
++        positions,
++        hidden,
++        query_start_loc=torch.tensor([0, 8, 13], dtype=torch.int32),
++        idx_mapping=torch.tensor([3, 0]),
++        num_reqs=2,
++        num_tokens=13,
++        num_sampled=torch.tensor([3, 0]),
++        num_rejected=torch.tensor([5, 0]),
++        last_sampled=last_sampled,
++        next_prefill_tokens=next_prefill,
++    )
++
++    ids = native.input_ids[:13].tolist()
++    assert ids[:3] == [101, 102, 999]
++    assert ids[8:13] == [201, 202, 203, 204, 205]
++    assert native.positions[:13].tolist() == [p + 1 for p in positions.tolist()]
++    slots = native.slot_mapping[:13].tolist()
++    assert slots[:3] == [3 * stride + p for p in (10, 11, 12)]
++    assert slots[3:8] == [-1] * 5
++    assert slots[8:13] == list(range(5))
++    assert native.last_indices[:2].tolist() == [2, 12]
++    assert native.seq_lens[:2].tolist() == [18, 5]
++
++
++def _all_rows(native, num_reqs, num_tokens, max_query_len, embed):
++    return native.layer(
++        embed(native.input_ids[:num_tokens]),
++        native.hidden[:num_tokens],
++        native.positions[:num_tokens],
++        native.key_cache,
++        native.value_cache,
++        native.slot_mapping[:num_tokens],
++        native.query_start_loc[: num_reqs + 1],
++        native.seq_lens[:num_reqs],
++        native.block_table[:num_reqs],
++        max_query_len,
++        native.max_seq_len,
++    )
++
++
++def _dense(native, tokens, hidden, embed, slot=0):
++    """One causal pass over a committed sequence: row i = MTP(h_i, x_{i+1})."""
++    n = hidden.shape[0]
++    device = hidden.device
++    zeros = torch.zeros(native.max_num_reqs, dtype=torch.int64, device=device)
++    next_prefill = zeros.clone()
++    next_prefill[slot] = tokens[n]
++    native.prepare(
++        tokens[:n],
++        torch.arange(n, device=device),
++        hidden,
++        torch.tensor([0, n], dtype=torch.int32, device=device),
++        torch.tensor([slot], device=device),
++        1,
++        n,
++        zeros[:1],
++        zeros[:1],
++        zeros,
++        next_prefill,
++    )
++    return _all_rows(native, 1, n, n, embed)
++
++
++@requires_cuda
++@torch.inference_mode()
++def test_native_incremental_matches_dense():
++    """Across chunked prefill, every rejection count 0..7, a request joining
++    mid-flight and slot reuse, each round's T1 hidden equals the dense row of
++    the committed prefix it stands for."""
++    device = torch.device("cuda")
++    native = _native_mtp(device)
++    dense_native = _native_mtp(device)
++    embed = torch.nn.Embedding(VOCAB, HIDDEN, dtype=torch.bfloat16, device=device)
++    gen = torch.Generator(device=device).manual_seed(0)
++
++    def new_request(slot, schedule, start):
++        length = sum(n if kind == "prefill" else n + 1 for kind, n in schedule) + 8
++        return {
++            "slot": slot,
++            "schedule": list(schedule),
++            "start": start,
++            "p": 0,
++            "tokens": torch.randint(
++                0, VOCAB, (length + 1,), device=device, generator=gen
++            ),
++            "hidden": torch.randn(
++                length, HIDDEN, device=device, dtype=torch.bfloat16, generator=gen
++            ),
++        }
++
++    def prefill(*chunks):
++        return [("prefill", n) for n in chunks]
++
++    def verify(*accepted):
++        return [("verify", a) for a in accepted]
++
++    requests = [
++        new_request(2, prefill(25, 15) + verify(0, 1, 2, 3, 4, 5, 6, 7), 0),
++        new_request(0, prefill(9) + verify(7, 6, 5, 4, 3, 2, 1, 0), 0),
++        new_request(5, prefill(10, 10, 10) + verify(3, 7, 0, 5), 3),
++    ]
++    # Takes slot 0 once request 1 finishes.
++    reuse = new_request(0, prefill(20) + verify(2, 7), None)
++    num_rounds = sum(len(r["schedule"]) for r in requests + [reuse])
++
++    checked = 0
++    for round_idx in range(32):
++        if reuse["start"] is None and not requests[1]["schedule"]:
++            reuse["start"] = round_idx
++            requests.append(reuse)
++        active = [
++            r
++            for r in requests
++            if r["start"] is not None and r["start"] <= round_idx and r["schedule"]
++        ]
++        if not active:
++            break
++        ids, pos, hid, query_start, sampled, rejected, expect = (
++            [],
++            [],
++            [],
++            [0],
++            [],
++            [],
++            [],
++        )
++        last_sampled = torch.zeros(
++            native.max_num_reqs, dtype=torch.int64, device=device
++        )
++        next_prefill = torch.zeros_like(last_sampled)
++        for r in active:
++            kind, n = r["schedule"].pop(0)
++            p, x, h = r["p"], r["tokens"], r["hidden"]
++            if kind == "prefill":
++                rows = accepted_rows = n
++                ids.append(x[p : p + n])
++                hid.append(h[p : p + n])
++                more_prefill = bool(r["schedule"]) and r["schedule"][0][0] == "prefill"
++                sampled.append(0 if more_prefill else 1)
++                (next_prefill if more_prefill else last_sampled)[r["slot"]] = x[p + n]
++                rejected.append(0)
++            else:
++                rows, accepted_rows = 8, n + 1
++                drafts = torch.randint(0, VOCAB, (7,), device=device, generator=gen)
++                drafts[:n] = x[p + 1 : p + 1 + n]
++                ids.append(torch.cat((x[p : p + 1], drafts)))
++                rejected_hidden = torch.randn(
++                    7 - n, HIDDEN, device=device, dtype=torch.bfloat16, generator=gen
++                )
++                hid.append(torch.cat((h[p : p + n + 1], rejected_hidden)))
++                sampled.append(n + 1)
++                last_sampled[r["slot"]] = x[p + n + 1]
++                rejected.append(7 - n)
++            pos.append(torch.arange(p, p + rows, device=device))
++            query_start.append(query_start[-1] + rows)
++            r["p"] = p + accepted_rows
++            expect.append((r, r["p"] - 1))
++
++        num_reqs, num_tokens = len(active), query_start[-1]
++        native.prepare(
++            torch.cat(ids),
++            torch.cat(pos),
++            torch.cat(hid),
++            torch.tensor(query_start, dtype=torch.int32, device=device),
++            torch.tensor([r["slot"] for r in active], device=device),
++            num_reqs,
++            num_tokens,
++            torch.tensor(sampled, device=device),
++            torch.tensor(rejected, device=device),
++            last_sampled,
++            next_prefill,
++        )
++        max_query_len = max(b - a for a, b in zip(query_start, query_start[1:]))
++        t1_hidden = native.forward(num_reqs, num_tokens, max_query_len, embed)
++
++        for i, (r, row) in enumerate(expect):
++            dense = _dense(dense_native, r["tokens"], r["hidden"][: row + 1], embed)
++            torch.testing.assert_close(t1_hidden[i], dense[row])
++            checked += 1
++
++    assert checked == num_rounds
++
++
++@requires_cuda
++@torch.inference_mode()
++def test_native_layer_matches_transformers():
++    """Gated attention, zero-centered norms and partial NeoX RoPE agree with
++    the transformers Qwen3.5 decoder layer."""
++    hf = transformers_qwen3_5
++    device, dtype = torch.device("cuda"), torch.bfloat16
++    config = _text_config()
++    config._attn_implementation = "eager"
++    native = _native_mtp(device, seed=1)
++    layer = native.layer
++
++    reference = hf.Qwen3_5DecoderLayer(config, layer_idx=0).to(device, dtype).eval()
++    reference.load_state_dict(
++        {
++            "self_attn.q_proj.weight": layer.q_proj.weight,
++            "self_attn.k_proj.weight": layer.k_proj.weight,
++            "self_attn.v_proj.weight": layer.v_proj.weight,
++            "self_attn.o_proj.weight": layer.o_proj.weight,
++            "self_attn.q_norm.weight": layer.q_norm,
++            "self_attn.k_norm.weight": layer.k_norm,
++            "mlp.gate_proj.weight": layer.gate_proj.weight,
++            "mlp.up_proj.weight": layer.up_proj.weight,
++            "mlp.down_proj.weight": layer.down_proj.weight,
++            "input_layernorm.weight": layer.input_layernorm,
++            "post_attention_layernorm.weight": layer.post_attention_layernorm,
++        }
++    )
++
++    def norm(x, weight):
++        module = hf.Qwen3_5RMSNorm(HIDDEN, 1e-6).to(device, dtype)
++        module.weight.data.copy_(weight)
++        return module(x)
++
++    n = 37
++    embed = torch.nn.Embedding(VOCAB, HIDDEN, dtype=dtype, device=device)
++    tokens = torch.randint(0, VOCAB, (n + 1,), device=device)
++    hidden = torch.randn(n, HIDDEN, device=device, dtype=dtype)
++
++    actual = _dense(native, tokens, hidden, embed)
++
++    x = layer.fc(
++        torch.cat(
++            (
++                norm(embed(tokens[1:]), layer.pre_fc_norm_embedding),
++                norm(hidden, layer.pre_fc_norm_hidden),
++            ),
++            dim=-1,
++        )
++    )
++    rope = hf.Qwen3_5TextRotaryEmbedding(config).to(device)
++    position_embeddings = rope(x[None], torch.arange(1, n + 1, device=device)[None])
++    causal = torch.full((n, n), float("-inf"), device=device, dtype=dtype).triu(1)
++    out = reference(
++        x[None],
++        position_embeddings=position_embeddings,
++        attention_mask=causal[None, None],
++    )
++    out = out[0] if isinstance(out, tuple) else out
++    expected = norm(out[0], layer.norm)
++    # Paged flash-attn and HF eager attention round differently: the default
++    # bf16 rtol (~2 ulp), plus one ulp at the output's scale for near-zeros.
++    atol = torch.finfo(dtype).eps * expected.abs().max().item()
++    torch.testing.assert_close(actual, expected, atol=atol, rtol=1.6e-2)
+diff --git a/tools/pre_commit/test_tethering_allowlist.txt b/tools/pre_commit/test_tethering_allowlist.txt
+index 78ef73e84914..3b81d2ddf389 100644
+--- a/tools/pre_commit/test_tethering_allowlist.txt
++++ b/tools/pre_commit/test_tethering_allowlist.txt
+@@ -58,6 +58,7 @@ tests/lora/test_deepseekv2_tp.py  # --ignore'd from sharded LoRA run; no dedicat
+ tests/lora/test_qwen3moe_tp.py  # --ignore'd from sharded LoRA run; no dedicated *_tp job
+ 
+ # tests/v1/ - the v1 subtree is otherwise covered by many `pytest v1/...` jobs.
++tests/v1/e2e/spec_decode/test_dmtp.py  # needs the DMTP draft (Piggy12/Qwen3.6-27B-DMTP), not yet in the vllm-project HF org; skipped unless DMTP_TARGET/DMTP_DRAFT are set
+ tests/v1/ec_connector/integration/test_nixl_failure.py  # 2-GPU + NIXL E/PD integration test (#55290); no Buildkite job collects ec_connector/integration/
+ tests/v1/kv_connector/nixl_integration/test_disagg_accuracy.py  # run by intel_jobs/misc_intel.yaml's run_xpu_disagg_accuracy_test.sh, which names it via $EXP_ROOT (the script's own dir) - not statically resolvable
+ 
+diff --git a/vllm/model_executor/models/qwen3_dmtp.py b/vllm/model_executor/models/qwen3_dmtp.py
+new file mode 100644
+index 000000000000..11160da31b4c
+--- /dev/null
++++ b/vllm/model_executor/models/qwen3_dmtp.py
+@@ -0,0 +1,105 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""DMTP draft: a DFlash2 block drafter whose first proposal comes from the
++target's native MTP layer.
++
++The draft sees [A, T1, MASK x 6] where A is the last emitted token and T1 is the
++native MTP proposal. The MTP hidden state that predicted T1 is passed through a
++learned rank-256 residual and added to T1's input embedding only.
++
++Checkpoint conventions (matching the reference SGLang runtime):
++- only `hidden_norm` (the context projection norm) uses a zero-centered gamma;
++  every other norm is a plain RMSNorm,
++- the grouped-conv `base_kernel` already contains the identity tap,
++- RoPE is NeoX-style on 25% of the head dim with theta 1e7.
++"""
++
++from collections.abc import Iterable
++
++import torch
++import torch.nn.functional as F
++from torch import nn
++
++from vllm.config import VllmConfig
++from vllm.v1.worker.gpu.spec_decode.dmtp.config import (
++    DMTP_BLOCK_SIZE,
++    DMTPSpeculatorConfig,
++)
++
++from .qwen3_dflash2 import DFlash2Qwen3ForCausalLM, DFlash2Qwen3Model
++
++
++class MTPT1Residual(nn.Module):
++    """E(T1) += W_up SiLU(W_down RMS(h_MTP)); the RMS has no learned gain."""
++
++    def __init__(self, hidden_size: int, rank: int, eps: float, dtype: torch.dtype):
++        super().__init__()
++        self.eps = eps
++        self.down = nn.Linear(hidden_size, rank, bias=False, dtype=dtype)
++        self.up = nn.Linear(rank, hidden_size, bias=False, dtype=dtype)
++
++    def forward(self, mtp_hidden: torch.Tensor) -> torch.Tensor:
++        hidden = mtp_hidden.float()
++        normalized = hidden * torch.rsqrt(
++            hidden.square().mean(dim=-1, keepdim=True) + self.eps
++        )
++        return self.up(F.silu(self.down(normalized.to(self.down.weight.dtype))))
++
++
++class DMTPQwen3Model(DFlash2Qwen3Model):
++    def __init__(
++        self, *, vllm_config: VllmConfig, start_layer_id: int = 0, prefix: str = ""
++    ) -> None:
++        super().__init__(
++            vllm_config=vllm_config, start_layer_id=start_layer_id, prefix=prefix
++        )
++        draft_config = self.config.dflash_config
++        self.mtp_prefix_conditioner = MTPT1Residual(
++            self.config.hidden_size,
++            int(draft_config["mtp_prefix_rank"]),
++            float(draft_config.get("mtp_prefix_eps", 1e-6)),
++            vllm_config.model_config.dtype,
++        )
++
++    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
++        loaded = super().load_weights(weights)
++        if self.config.dflash_config.get("hidden_norm_zero_centered_gamma", False):
++            # x * rsqrt(mean(x^2)) * (1 + w): fold the 1 in so the plain RMSNorm
++            # kernels (and the fused context-KV path aliasing this weight) match.
++            with torch.no_grad():
++                weight = self.hidden_norm.weight
++                weight.copy_((weight.float() + 1.0).to(weight.dtype))
++        return loaded
++
++
++class DMTPQwen3ForCausalLM(DFlash2Qwen3ForCausalLM):
++    speculator_config_class = DMTPSpeculatorConfig
++
++    model_cls = DMTPQwen3Model
++
++    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
++        spec = vllm_config.speculative_config
++        if spec is None or spec.custom_method != "dmtp":
++            raise ValueError(
++                "DFlash2T1ResidualDraftModel requires speculative method 'dmtp'."
++            )
++        super().__init__(vllm_config=vllm_config, prefix=prefix)
++
++    def embed_dmtp_inputs(
++        self, input_ids: torch.Tensor, mtp_hidden: torch.Tensor
++    ) -> torch.Tensor:
++        """Embed [A, T1, MASK x 6] rows, adding the MTP residual at slot 1.
++
++        input_ids: [num_tokens] laid out in blocks of DMTP_BLOCK_SIZE;
++        mtp_hidden: [num_tokens // DMTP_BLOCK_SIZE, hidden].
++        """
++        embeds = self.model.embed_input_ids(input_ids).view(
++            -1, DMTP_BLOCK_SIZE, self.config.hidden_size
++        )
++        residual = self.model.mtp_prefix_conditioner(mtp_hidden)
++        slot = int(self.config.dflash_config.get("mtp_t1_input_slot", 1))
++        embeds[:, slot] += residual.to(embeds.dtype)
++        return embeds.view(-1, self.config.hidden_size)
++
++
++EntryClass = DMTPQwen3ForCausalLM
+diff --git a/vllm/model_executor/models/registry.py b/vllm/model_executor/models/registry.py
+index ac719189e1d0..a67147483ca0 100644
+--- a/vllm/model_executor/models/registry.py
++++ b/vllm/model_executor/models/registry.py
+@@ -693,6 +693,7 @@
+         "ricursive_dflash2",
+         "RicursiveDFlash2ForCausalLM",
+     ),
++    "DFlash2T1ResidualDraftModel": ("qwen3_dmtp", "DMTPQwen3ForCausalLM"),
+     "DSpineDraftModel": ("qwen3_dspine", "DSpineQwen3ForCausalLM"),
+     # Muse Glimmer's DFlash draft head, reusing the generic qwen3_dflash
+     # implementation. EAGLEConfig rewrites a dflash draft's architecture to
+diff --git a/vllm/v1/worker/gpu/spec_decode/dmtp/__init__.py b/vllm/v1/worker/gpu/spec_decode/dmtp/__init__.py
+new file mode 100644
+index 000000000000..e69de29bb2d1
+diff --git a/vllm/v1/worker/gpu/spec_decode/dmtp/config.py b/vllm/v1/worker/gpu/spec_decode/dmtp/config.py
+new file mode 100644
+index 000000000000..fe6166cda402
+--- /dev/null
++++ b/vllm/v1/worker/gpu/spec_decode/dmtp/config.py
+@@ -0,0 +1,89 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""DMTP: native MTP proposes T1, a DFlash2 block drafter proposes T2..T7.
++
++Enable with `--speculative-config '{"method": "dmtp", "model": <DMTP draft>,
++"num_speculative_tokens": 7}'`. This module must not import the speculator.
++"""
++
++from typing import TYPE_CHECKING
++
++from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
++
++if TYPE_CHECKING:
++    from vllm.config import SpeculativeConfig
++
++DMTP_ARCHITECTURE = "DFlash2T1ResidualDraftModel"
++# One native MTP proposal plus six DFlash2 proposals, drafted as [A, T1, MASK x 6].
++DMTP_NUM_SPECULATIVE_TOKENS = 7
++DMTP_BLOCK_SIZE = DMTP_NUM_SPECULATIVE_TOKENS + 1
++
++# The draft layout this implementation follows (see qwen3_dmtp.py).
++_REQUIRED_LAYOUT = {
++    "block_size": DMTP_BLOCK_SIZE,
++    "known_prefix_tokens": 2,
++    "mtp_t1_residual": True,
++    "mtp_t1_input_slot": 1,
++    "mtp_proposal_token_count": 1,
++    "dflash_proposal_token_count": 6,
++    "block_attention": "bidirectional",
++    "context_kv_boundary": "strictly_before_anchor",
++    "mtp_prefix_injection": "add_to_t1_input_embedding",
++}
++
++
++class DMTPSpeculatorConfig(DFlash2SpeculatorConfig):
++    speculator_class = "vllm.v1.worker.gpu.spec_decode.dmtp.speculator.DMTPSpeculator"
++    supports_watermarking = False
++
++    @classmethod
++    def adapt_draft_model_config(cls, spec: "SpeculativeConfig") -> None:
++        super().adapt_draft_model_config(spec)
++        hf_config = spec.draft_model_config.hf_config
++        # The export keeps rope_theta / partial_rotary_factor at the top level;
++        # get_rope reads them from rope_parameters.
++        rope = dict(getattr(hf_config, "rope_parameters", None) or {})
++        rope.setdefault("rope_type", "default")
++        rope["rope_theta"] = float(
++            getattr(hf_config, "rope_theta", None) or rope.get("rope_theta", 1e7)
++        )
++        rope["partial_rotary_factor"] = float(
++            getattr(hf_config, "partial_rotary_factor", None)
++            or hf_config.dflash_config.get("partial_rotary_factor", 1.0)
++        )
++        hf_config.rope_parameters = rope
++
++    @classmethod
++    def apply_options(cls, spec: "SpeculativeConfig") -> None:
++        super().apply_options(spec)
++        draft = spec.draft_model_config
++        if draft is None or DMTP_ARCHITECTURE not in draft.architectures:
++            raise ValueError(f"method='dmtp' requires a {DMTP_ARCHITECTURE} draft.")
++        if spec.num_speculative_tokens != DMTP_NUM_SPECULATIVE_TOKENS:
++            raise ValueError(
++                "DMTP requires num_speculative_tokens=7 (one native MTP proposal "
++                "and six DFlash2 proposals)."
++            )
++        if spec.draft_sample_method != "greedy":
++            raise ValueError("DMTP currently supports draft_sample_method='greedy'.")
++        if spec.enable_adaptive_verification:
++            raise ValueError("DMTP does not support adaptive verification.")
++        layout = draft.hf_config.dflash_config
++        for name, expected in _REQUIRED_LAYOUT.items():
++            if layout.get(name) != expected:
++                raise ValueError(
++                    f"Unsupported DMTP checkpoint: expected dflash_config.{name}="
++                    f"{expected!r}, got {layout.get(name)!r}."
++                )
++        target = spec.target_model_config.hf_text_config
++        if (
++            not str(target.model_type).startswith("qwen3_5")
++            or getattr(target, "mtp_num_hidden_layers", 0) < 1
++            or getattr(target, "mtp_use_dedicated_embeddings", False)
++        ):
++            raise ValueError(
++                "DMTP requires a Qwen3.5/3.6 target with a native MTP layer that "
++                "shares the target embeddings."
++            )
++        if spec.target_model_config.quantization or draft.quantization:
++            raise ValueError("DMTP currently requires unquantized weights.")
+diff --git a/vllm/v1/worker/gpu/spec_decode/dmtp/native_mtp.py b/vllm/v1/worker/gpu/spec_decode/dmtp/native_mtp.py
+new file mode 100644
+index 000000000000..8fbf85adc96c
+--- /dev/null
++++ b/vllm/v1/worker/gpu/spec_decode/dmtp/native_mtp.py
+@@ -0,0 +1,402 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The target's native MTP layer (Qwen3.5/3.6), run as DMTP's T1 proposer.
++
++A native row consumes the final (post-norm) target hidden at position i and
++the token at position i + 1; its post-norm output scores token i + 2. The row
++for the last committed position produces T1 for the next round and is the
++hidden state the DMTP draft's T1 residual conditions on.
++
++The layer keeps a private paged KV cache outside vLLM's KV cache manager. Each
++request slot (`idx_mapping`) owns a fixed range of blocks and rows are keyed by
++absolute position, so rejected rows never need rolling back: they write no KV
++and the next round overwrites their positions.
++"""
++
++import json
++from collections import defaultdict
++from pathlib import Path
++
++import torch
++import torch.nn.functional as F
++from safetensors import safe_open
++from torch import nn
++
++from vllm import _custom_ops as ops
++from vllm.config import VllmConfig
++from vllm.model_executor.model_loader.weight_utils import download_weights_from_hf
++from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
++from vllm.vllm_flash_attn import flash_attn_varlen_func
++
++NATIVE_BLOCK_SIZE = 64
++
++
++def _gemma_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
++    # Qwen3.5 norms: x * rsqrt(mean(x^2) + eps) * (1 + w), computed in fp32.
++    xf = x.float()
++    xf = xf * torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + eps)
++    return (xf * (1.0 + weight.float())).to(x.dtype)
++
++
++class NativeMTPLayer(nn.Module):
++    """Parameters named after the target checkpoint's `mtp.*` tensors."""
++
++    def __init__(self, config, dtype: torch.dtype):
++        super().__init__()
++        hidden = config.hidden_size
++        self.eps = config.rms_norm_eps
++        self.num_heads = config.num_attention_heads
++        self.num_kv_heads = config.num_key_value_heads
++        self.head_dim = getattr(config, "head_dim", hidden // self.num_heads)
++        inter = config.intermediate_size
++
++        def linear(i, o):
++            return nn.Linear(i, o, bias=False, dtype=dtype)
++
++        def norm(n):
++            return nn.Parameter(torch.zeros(n, dtype=dtype), requires_grad=False)
++
++        self.fc = linear(2 * hidden, hidden)
++        self.pre_fc_norm_embedding = norm(hidden)
++        self.pre_fc_norm_hidden = norm(hidden)
++        self.input_layernorm = norm(hidden)
++        self.post_attention_layernorm = norm(hidden)
++        self.norm = norm(hidden)
++        # q_proj packs [query, gate] per head (attn_output_gate).
++        self.q_proj = linear(hidden, self.num_heads * self.head_dim * 2)
++        self.k_proj = linear(hidden, self.num_kv_heads * self.head_dim)
++        self.v_proj = linear(hidden, self.num_kv_heads * self.head_dim)
++        self.o_proj = linear(self.num_heads * self.head_dim, hidden)
++        self.q_norm = norm(self.head_dim)
++        self.k_norm = norm(self.head_dim)
++        self.gate_proj = linear(hidden, inter)
++        self.up_proj = linear(hidden, inter)
++        self.down_proj = linear(inter, hidden)
++
++        rope = dict(getattr(config, "rope_parameters", None) or {})
++        theta = float(rope.get("rope_theta", getattr(config, "rope_theta", 1e7)))
++        partial = float(
++            rope.get(
++                "partial_rotary_factor",
++                getattr(config, "partial_rotary_factor", 1.0),
++            )
++        )
++        self.rotary_dim = int(self.head_dim * partial)
++        inv_freq = 1.0 / (
++            theta
++            ** (
++                torch.arange(0, self.rotary_dim, 2, dtype=torch.float32)
++                / self.rotary_dim
++            )
++        )
++        self.register_buffer("inv_freq", inv_freq, persistent=False)
++        self.register_buffer(
++            "unit_scale", torch.ones((), dtype=torch.float32), persistent=False
++        )
++        self.fa_version = get_flash_attn_version() or 2
++
++    # Checkpoint name -> attribute.
++    CHECKPOINT_NAMES = {
++        "fc.weight": "fc.weight",
++        "pre_fc_norm_embedding.weight": "pre_fc_norm_embedding",
++        "pre_fc_norm_hidden.weight": "pre_fc_norm_hidden",
++        "norm.weight": "norm",
++        "layers.0.input_layernorm.weight": "input_layernorm",
++        "layers.0.post_attention_layernorm.weight": "post_attention_layernorm",
++        "layers.0.self_attn.q_proj.weight": "q_proj.weight",
++        "layers.0.self_attn.k_proj.weight": "k_proj.weight",
++        "layers.0.self_attn.v_proj.weight": "v_proj.weight",
++        "layers.0.self_attn.o_proj.weight": "o_proj.weight",
++        "layers.0.self_attn.q_norm.weight": "q_norm",
++        "layers.0.self_attn.k_norm.weight": "k_norm",
++        "layers.0.mlp.gate_proj.weight": "gate_proj.weight",
++        "layers.0.mlp.up_proj.weight": "up_proj.weight",
++        "layers.0.mlp.down_proj.weight": "down_proj.weight",
++    }
++
++    def _rope(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
++        # NeoX-style rotation of the first rotary_dim channels.
++        rot, rest = x[..., : self.rotary_dim], x[..., self.rotary_dim :]
++        x1, x2 = rot.float().chunk(2, dim=-1)
++        out = torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1)
++        return torch.cat((out.to(x.dtype), rest), dim=-1)
++
++    def forward(
++        self,
++        embeds: torch.Tensor,
++        previous_hidden: torch.Tensor,
++        positions: torch.Tensor,
++        key_cache: torch.Tensor,
++        value_cache: torch.Tensor,
++        slot_mapping: torch.Tensor,
++        query_start_loc: torch.Tensor,
++        seq_lens: torch.Tensor,
++        block_table: torch.Tensor,
++        max_query_len: int,
++        max_seq_len: int,
++    ) -> torch.Tensor:
++        eps = self.eps
++        num_tokens = embeds.shape[0]
++        hidden = self.fc(
++            torch.cat(
++                (
++                    _gemma_rms_norm(embeds, self.pre_fc_norm_embedding, eps),
++                    _gemma_rms_norm(previous_hidden, self.pre_fc_norm_hidden, eps),
++                ),
++                dim=-1,
++            )
++        )
++        normed = _gemma_rms_norm(hidden, self.input_layernorm, eps)
++        query, gate = (
++            self.q_proj(normed)
++            .view(num_tokens, self.num_heads, 2 * self.head_dim)
++            .chunk(2, dim=-1)
++        )
++        query = _gemma_rms_norm(query, self.q_norm, eps)
++        key = _gemma_rms_norm(
++            self.k_proj(normed).view(num_tokens, self.num_kv_heads, self.head_dim),
++            self.k_norm,
++            eps,
++        )
++        value = self.v_proj(normed).view(num_tokens, self.num_kv_heads, self.head_dim)
++
++        freqs = positions.float()[:, None] * self.inv_freq[None, :]
++        cos, sin = freqs.cos()[:, None, :], freqs.sin()[:, None, :]
++        query = self._rope(query, cos, sin).contiguous()
++        key = self._rope(key, cos, sin).contiguous()
++
++        ops.reshape_and_cache_flash(
++            key,
++            value.contiguous(),
++            key_cache,
++            value_cache,
++            slot_mapping,
++            "auto",
++            self.unit_scale,
++            self.unit_scale,
++        )
++        attn = flash_attn_varlen_func(
++            q=query,
++            k=key_cache,
++            v=value_cache,
++            max_seqlen_q=max_query_len,
++            cu_seqlens_q=query_start_loc,
++            max_seqlen_k=max_seq_len,
++            seqused_k=seq_lens,
++            softmax_scale=self.head_dim**-0.5,
++            causal=True,
++            block_table=block_table,
++            fa_version=self.fa_version,
++        )
++        attn = attn.reshape(num_tokens, -1) * torch.sigmoid(
++            gate.reshape(num_tokens, -1)
++        )
++        hidden = hidden + self.o_proj(attn)
++        normed = _gemma_rms_norm(hidden, self.post_attention_layernorm, eps)
++        hidden = hidden + self.down_proj(
++            F.silu(self.gate_proj(normed)) * self.up_proj(normed)
++        )
++        return _gemma_rms_norm(hidden, self.norm, eps)
++
++
++def _load_native_weights(vllm_config: VllmConfig, layer: NativeMTPLayer) -> None:
++    model_config = vllm_config.model_config
++    root = Path(model_config.model)
++    if not root.is_dir():
++        # Already downloaded with the target; this resolves the cached snapshot.
++        root = Path(
++            download_weights_from_hf(
++                model_config.model,
++                vllm_config.load_config.download_dir,
++                ["*.safetensors", "model.safetensors.index.json"],
++                model_config.revision,
++            )
++        )
++    index = root / "model.safetensors.index.json"
++    if not index.is_file():
++        raise ValueError(f"DMTP reads the native MTP weights via {index}.")
++    weight_map = json.loads(index.read_text())["weight_map"]
++    by_shard: dict[str, list[str]] = defaultdict(list)
++    for name in layer.CHECKPOINT_NAMES:
++        full = f"mtp.{name}"
++        if full not in weight_map:
++            raise ValueError(f"Target checkpoint has no native MTP weight {full}.")
++        by_shard[weight_map[full]].append(name)
++    params = dict(layer.named_parameters())
++    for shard, names in by_shard.items():
++        with safe_open(str(root / shard), framework="pt", device="cpu") as f:
++            for name in names:
++                tensor = f.get_tensor(f"mtp.{name}")
++                param = params[layer.CHECKPOINT_NAMES[name]]
++                if tensor.shape != param.shape:
++                    raise ValueError(
++                        f"mtp.{name}: expected {tuple(param.shape)}, "
++                        f"got {tuple(tensor.shape)}"
++                    )
++                param.data.copy_(tensor.to(param.dtype))
++
++
++class NativeMTP:
++    """The native layer plus its private KV pool and per-step batch buffers."""
++
++    def __init__(
++        self,
++        layer: NativeMTPLayer,
++        max_num_reqs: int,
++        max_num_tokens: int,
++        max_model_len: int,
++    ):
++        self.layer = layer
++        device = layer.fc.weight.device
++        dtype = layer.fc.weight.dtype
++        self.max_num_reqs = max_num_reqs
++        # One spare block bounds reads of discarded rows near max_model_len;
++        # slot max_num_reqs is private scratch for padded / dummy rows.
++        self.blocks_per_req = -(-max_model_len // NATIVE_BLOCK_SIZE) + 1
++        self.max_seq_len = self.blocks_per_req * NATIVE_BLOCK_SIZE
++        num_blocks = (max_num_reqs + 1) * self.blocks_per_req
++        kv_shape = (num_blocks, NATIVE_BLOCK_SIZE, layer.num_kv_heads, layer.head_dim)
++        self.key_cache = torch.zeros(kv_shape, dtype=dtype, device=device)
++        self.value_cache = torch.zeros(kv_shape, dtype=dtype, device=device)
++
++        hidden = layer.fc.out_features
++        self.input_ids = torch.zeros(max_num_tokens, dtype=torch.int64, device=device)
++        self.positions = torch.zeros(max_num_tokens, dtype=torch.int64, device=device)
++        self.hidden = torch.zeros(max_num_tokens, hidden, dtype=dtype, device=device)
++        self.slot_mapping = torch.full(
++            (max_num_tokens,), -1, dtype=torch.int64, device=device
++        )
++        self.query_start_loc = torch.zeros(
++            max_num_reqs + 1, dtype=torch.int32, device=device
++        )
++        self.seq_lens = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
++        self.last_indices = torch.zeros(max_num_reqs, dtype=torch.int64, device=device)
++        self.block_table = torch.zeros(
++            max_num_reqs, self.blocks_per_req, dtype=torch.int32, device=device
++        )
++        self.block_offsets = torch.arange(
++            self.blocks_per_req, dtype=torch.int32, device=device
++        )
++        self.token_indices = torch.arange(max_num_tokens, device=device)
++
++    @classmethod
++    def from_target(
++        cls,
++        vllm_config: VllmConfig,
++        device: torch.device,
++        max_num_reqs: int,
++        max_num_tokens: int,
++    ) -> "NativeMTP":
++        """Build the layer from the target checkpoint's `mtp.*` weights."""
++        model_config = vllm_config.model_config
++        with torch.device(device):
++            layer = NativeMTPLayer(
++                model_config.hf_text_config, model_config.dtype
++            ).eval()
++        if vllm_config.load_config.load_format == "dummy":
++            for p in layer.parameters():
++                p.data.normal_(0, 0.02)
++        else:
++            _load_native_weights(vllm_config, layer)
++        return cls(layer, max_num_reqs, max_num_tokens, model_config.max_model_len)
++
++    @property
++    def kv_bytes(self) -> int:
++        return 2 * self.key_cache.numel() * self.key_cache.element_size()
++
++    def prepare(
++        self,
++        target_input_ids: torch.Tensor,
++        target_positions: torch.Tensor,
++        target_hidden: torch.Tensor,
++        query_start_loc: torch.Tensor,
++        idx_mapping: torch.Tensor,
++        num_reqs: int,
++        num_tokens: int,
++        num_sampled: torch.Tensor,
++        num_rejected: torch.Tensor,
++        last_sampled: torch.Tensor,
++        next_prefill_tokens: torch.Tensor,
++    ) -> None:
++        """Device-only bookkeeping for one round (no host sync).
++
++        Target row j of a request (at position i) pairs with the token at
++        i + 1: the next target input row, or for the last accepted row the
++        verifier's bonus / correction token (the next prompt token during a
++        chunked prefill). Rows past the accepted prefix still run as queries so
++        the causal diagonal stays aligned, but they write no KV.
++        """
++        n, t = num_reqs, num_tokens
++        offsets = query_start_loc[: n + 1].long()
++        ends = offsets[1:] - num_rejected[:n].long()
++        slots = idx_mapping[:n].long()
++        anchors = torch.where(
++            num_sampled[:n] > 0,
++            last_sampled.view(-1)[slots],
++            next_prefill_tokens.view(-1)[slots],
++        )
++        indices = self.token_indices[:t]
++        rows = torch.searchsorted(offsets[1:].contiguous(), indices, right=True)
++        successors = target_input_ids[(indices + 1).clamp(max=t - 1)]
++        self.input_ids[:t] = torch.where(
++            indices == ends[rows] - 1, anchors[rows], successors
++        )
++        self.hidden[:t] = target_hidden[:t]
++        positions = target_positions[:t]
++        # Matches the reference runtime: the row (h_i, x_{i+1}) has RoPE i + 1.
++        self.positions[:t] = positions + 1
++        stride = self.blocks_per_req * NATIVE_BLOCK_SIZE
++        self.slot_mapping[:t] = torch.where(
++            indices < ends[rows], slots[rows] * stride + positions, -1
++        )
++        self.last_indices[:n] = ends - 1
++        self.query_start_loc[: n + 1] = offsets
++        self.seq_lens[:n] = positions[offsets[:-1]] + (offsets[1:] - offsets[:-1])
++        self.block_table[:n] = slots[:, None] * self.blocks_per_req + self.block_offsets
++
++    def prepare_dummy(self, num_tokens: int) -> tuple[int, int]:
++        """Lay out num_tokens dummy rows as sequences that all read the scratch
++        slot and write no KV. Returns the dummy (num_reqs, num_tokens)."""
++        device = self.positions.device
++        seq_len = min(self.max_seq_len, num_tokens)
++        num_reqs = min(-(-num_tokens // seq_len), self.max_num_reqs)
++        num_tokens = min(num_tokens, num_reqs * seq_len)
++        starts = torch.arange(num_reqs + 1, device=device) * seq_len
++        starts = starts.clamp(max=num_tokens)
++        self.input_ids[:num_tokens] = 0
++        self.positions[:num_tokens] = (
++            torch.arange(num_tokens, device=device) % seq_len + 1
++        )
++        self.hidden[:num_tokens] = 0
++        self.slot_mapping[:num_tokens] = -1
++        self.query_start_loc[: num_reqs + 1] = starts
++        self.seq_lens[:num_reqs] = starts[1:] - starts[:-1]
++        self.last_indices[:num_reqs] = starts[1:] - 1
++        self.block_table[:num_reqs] = (
++            self.max_num_reqs * self.blocks_per_req + self.block_offsets
++        )
++        return num_reqs, num_tokens
++
++    def forward(
++        self,
++        num_reqs: int,
++        num_tokens: int,
++        max_query_len: int,
++        embed: nn.Module,
++    ) -> torch.Tensor:
++        """Run the prepared rows; returns the hidden of each request's last
++        accepted row, [num_reqs, hidden]."""
++        out = self.layer(
++            embed(self.input_ids[:num_tokens]),
++            self.hidden[:num_tokens],
++            self.positions[:num_tokens],
++            self.key_cache,
++            self.value_cache,
++            self.slot_mapping[:num_tokens],
++            self.query_start_loc[: num_reqs + 1],
++            self.seq_lens[:num_reqs],
++            self.block_table[:num_reqs],
++            max_query_len,
++            self.max_seq_len,
++        )
++        return out[self.last_indices[:num_reqs]]
+diff --git a/vllm/v1/worker/gpu/spec_decode/dmtp/speculator.py b/vllm/v1/worker/gpu/spec_decode/dmtp/speculator.py
+new file mode 100644
+index 000000000000..a62f1b48d488
+--- /dev/null
++++ b/vllm/v1/worker/gpu/spec_decode/dmtp/speculator.py
+@@ -0,0 +1,260 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""DMTP speculator: native MTP proposes T1; DFlash2 proposes T2..T7.
++
++Per round, after the target verifies [A, T1..T7]:
++1. The native MTP layer consumes the accepted target rows (final hidden at i,
++   token at i + 1) and writes them to its private KV. The row for the last
++   accepted position yields T1 (greedy) and h_MTP.
++2. The inherited DFlash path stores the target's context features as draft
++   KV and lays out [A, MASK x 7] per request. Slot 1 is replaced by T1, whose
++   embedding gets the learned h_MTP residual.
++3. One bidirectional draft pass; slots 2..7 are scored by the DFlash2
++   candidate selector with T1 as the first predecessor, and walked greedily.
++"""
++
++from typing import Any
++
++import torch
++import torch.nn as nn
++
++from vllm.config import VllmConfig
++from vllm.config.compilation import CUDAGraphMode
++from vllm.forward_context import BatchDescriptor, set_forward_context
++from vllm.logger import init_logger
++from vllm.v1.worker.gpu.dp_utils import DPSyncState
++from vllm.v1.worker.gpu.input_batch import InputBatch
++from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
++from vllm.v1.worker.gpu.spec_decode.dmtp.config import (
++    DMTP_BLOCK_SIZE,
++    DMTP_NUM_SPECULATIVE_TOKENS,
++)
++from vllm.v1.worker.gpu.spec_decode.dmtp.native_mtp import NativeMTP
++
++logger = init_logger(__name__)
++
++# Draft slots: 0 = anchor A, 1 = T1 (native MTP), 2.. = DFlash2 proposals.
++_FIRST_DFLASH_SLOT = 2
++
++
++def greedy_selector_walk(
++    candidate_ids: torch.Tensor, scores: torch.Tensor
++) -> torch.Tensor:
++    """Follow each step's best edge from the previous step's chosen candidate.
++
++    candidate_ids: [R, S, K]; scores: [R, S, K(predecessor), K(successor)].
++    """
++    num_reqs, num_steps, _ = candidate_ids.shape
++    batch = torch.arange(num_reqs, device=candidate_ids.device)
++    previous = torch.zeros_like(batch)
++    tokens = []
++    for step in range(num_steps):
++        previous = scores[batch, step, previous].argmax(dim=-1)
++        tokens.append(candidate_ids[batch, step, previous])
++    return torch.stack(tokens, dim=1)
++
++
++class DMTPSpeculator(DFlash2Speculator):
++    _speculator_name = "DMTP"
++
++    def __init__(self, vllm_config: VllmConfig, device: torch.device):
++        super().__init__(vllm_config, device)
++        if self.num_speculative_steps != DMTP_NUM_SPECULATIVE_TOKENS:
++            raise ValueError("DMTP requires num_speculative_tokens=7.")
++        if vllm_config.cache_config.enable_prefix_caching:
++            # Cached prefixes skip the target forward, so the native MTP cache
++            # would miss their rows.
++            raise ValueError("DMTP requires --no-enable-prefix-caching.")
++        if vllm_config.scheduler_config.async_scheduling:
++            raise ValueError("DMTP requires --no-async-scheduling.")
++        if self.dp_size > 1 or self.dcp_size > 1:
++            raise ValueError("DMTP does not support data/context parallelism yet.")
++        # One T1 / h_MTP per draft block; sized for padded graph batches too.
++        num_blocks = max(self.max_num_reqs, self.max_num_tokens // DMTP_BLOCK_SIZE)
++        self._t1 = torch.zeros(num_blocks, dtype=torch.int64, device=device)
++        self._t1_hidden = torch.zeros(
++            num_blocks, self.hidden_size, dtype=self.dtype, device=device
++        )
++        self.native_mtp: NativeMTP | None = None
++
++    def load_model(self, target_model: nn.Module) -> None:
++        super().load_model(target_model)
++        self.native_mtp = NativeMTP.from_target(
++            self.vllm_config, self.device, self.max_num_reqs, self.max_num_tokens
++        )
++        logger.info(
++            "DMTP native MTP loaded (private KV %.1f MiB).",
++            self.native_mtp.kv_bytes / 2**20,
++        )
++
++    def _native_t1(self, num_reqs: int, hidden: torch.Tensor) -> None:
++        self._t1_hidden[:num_reqs] = hidden
++        self._t1[:num_reqs] = self.model.logits_processor.get_top_tokens(
++            self.model.lm_head, hidden
++        ).view(-1)
++
++    def _advance_native(
++        self,
++        input_batch: InputBatch,
++        last_hidden_states: torch.Tensor,
++        num_sampled: torch.Tensor,
++        num_rejected: torch.Tensor,
++        last_sampled: torch.Tensor,
++        next_prefill_tokens: torch.Tensor,
++    ) -> None:
++        native = self.native_mtp
++        assert native is not None
++        num_reqs, num_tokens = input_batch.num_reqs, input_batch.num_tokens
++        native.prepare(
++            input_batch.input_ids,
++            input_batch.positions,
++            last_hidden_states,
++            input_batch.query_start_loc,
++            input_batch.idx_mapping,
++            num_reqs,
++            num_tokens,
++            num_sampled,
++            num_rejected,
++            last_sampled,
++            next_prefill_tokens,
++        )
++        max_query_len = int(input_batch.num_scheduled_tokens[:num_reqs].max())
++        hidden = native.forward(
++            num_reqs, num_tokens, max_query_len, self.model.model.embed_input_ids
++        )
++        self._native_t1(num_reqs, hidden)
++
++    def _profile_native(self, num_tokens: int) -> None:
++        """Run the native layer once at the profiled token count so its
++        activations are counted (no KV is written)."""
++        native = self.native_mtp
++        assert native is not None
++        num_tokens = min(num_tokens, self.max_num_tokens)
++        num_reqs, num_tokens = native.prepare_dummy(num_tokens)
++        hidden = native.forward(
++            num_reqs,
++            num_tokens,
++            min(num_tokens, native.max_seq_len),
++            self.model.model.embed_input_ids,
++        )
++        self._native_t1(num_reqs, hidden)
++
++    @torch.inference_mode()
++    def propose(
++        self,
++        input_batch: InputBatch,
++        attn_metadata: dict[str, Any],
++        slot_mappings: dict[str, torch.Tensor],
++        last_hidden_states: torch.Tensor,
++        aux_hidden_states: list[torch.Tensor] | None,
++        num_sampled: torch.Tensor,
++        num_rejected: torch.Tensor,
++        last_sampled: torch.Tensor,
++        next_prefill_tokens: torch.Tensor,
++        temperature: torch.Tensor,
++        seeds: torch.Tensor,
++        dp_sync_state: DPSyncState | None = None,
++        dummy_run: bool = False,
++        skip_attn_for_dummy_run: bool = False,
++        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
++        is_profile: bool = False,
++        num_speculative_tokens: int | None = None,
++    ) -> torch.Tensor:
++        if not dummy_run:
++            self._advance_native(
++                input_batch,
++                last_hidden_states,
++                num_sampled,
++                num_rejected,
++                last_sampled,
++                next_prefill_tokens,
++            )
++        elif is_profile or skip_attn_for_dummy_run:
++            self._profile_native(input_batch.num_tokens)
++        return super().propose(
++            input_batch,
++            attn_metadata,
++            slot_mappings,
++            last_hidden_states,
++            aux_hidden_states,
++            num_sampled,
++            num_rejected,
++            last_sampled,
++            next_prefill_tokens,
++            temperature,
++            seeds,
++            dp_sync_state,
++            dummy_run,
++            skip_attn_for_dummy_run,
++            mm_inputs,
++            is_profile,
++            num_speculative_tokens,
++        )
++
++    @torch.inference_mode()
++    def _run_model(
++        self,
++        num_tokens: int,
++        attn_metadata: dict[str, Any] | None,
++        slot_mappings: dict[str, torch.Tensor] | None,
++        num_tokens_across_dp: torch.Tensor | None,
++        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
++    ) -> torch.Tensor:
++        # Every block is [A, MASK x 7] from prepare_dflash_inputs; DMTP feeds
++        # [A, T1, MASK x 6]. T1 and h_MTP live in fixed buffers, so this is
++        # also valid inside the captured FULL graph.
++        input_ids = self.input_buffers.input_ids[:num_tokens]
++        num_blocks = num_tokens // DMTP_BLOCK_SIZE
++        input_ids.view(num_blocks, DMTP_BLOCK_SIZE)[:, 1] = self._t1[:num_blocks]
++        with set_forward_context(
++            attn_metadata,
++            self.vllm_config,
++            num_tokens=num_tokens,
++            cudagraph_runtime_mode=cudagraph_runtime_mode,
++            num_tokens_across_dp=num_tokens_across_dp,
++            slot_mapping=slot_mappings,
++            batch_descriptor=BatchDescriptor(num_tokens=num_tokens),
++            is_padding=self.input_buffers.is_padding[:num_tokens],
++        ):
++            inputs_embeds = self.model.embed_dmtp_inputs(
++                input_ids, self._t1_hidden[:num_blocks]
++            )
++            return self.model(
++                input_ids=input_ids,
++                positions=self.input_buffers.positions[:num_tokens],
++                inputs_embeds=inputs_embeds,
++            )
++
++    def _generate_draft(
++        self,
++        num_reqs: int,
++        num_tokens_padded: int,
++        attn_metadata: dict[str, Any] | None,
++        slot_mappings: dict[str, torch.Tensor] | None,
++        num_tokens_across_dp: torch.Tensor | None,
++        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
++    ) -> None:
++        hidden = self._run_model(
++            num_tokens_padded,
++            attn_metadata,
++            slot_mappings,
++            num_tokens_across_dp,
++            cudagraph_runtime_mode,
++        )
++        # Slot s predicts the token at slot s; only slots 2..7 are scored.
++        suffix = hidden.view(-1, DMTP_BLOCK_SIZE, self.hidden_size)[
++            :num_reqs, _FIRST_DFLASH_SLOT:
++        ].contiguous()
++        num_steps = DMTP_BLOCK_SIZE - _FIRST_DFLASH_SLOT
++        candidate_ids, unary_logits = self.model.compute_candidates(
++            suffix.view(-1, self.hidden_size)
++        )
++        candidate_ids = candidate_ids.view(num_reqs, num_steps, self.top_k)
++        unary_logits = unary_logits.view_as(candidate_ids)
++        t1 = self._t1[:num_reqs]
++        # T1 is the first predecessor of the selector walk.
++        scores = self.model.model.candidate_selector(
++            candidate_ids, unary_logits, suffix, t1
++        )
++        self.draft_tokens[:num_reqs, 0] = t1
++        self.draft_tokens[:num_reqs, 1:] = greedy_selector_walk(candidate_ids, scores)
+diff --git a/vllm/v1/worker/gpu/spec_decode/speculator_config.py b/vllm/v1/worker/gpu/spec_decode/speculator_config.py
+index 1a0ee9e5d756..bf526a3dac81 100644
+--- a/vllm/v1/worker/gpu/spec_decode/speculator_config.py
++++ b/vllm/v1/worker/gpu/spec_decode/speculator_config.py
+@@ -384,7 +384,11 @@ def _builtin(module: str, name: str) -> str:
+ }
+ 
+ # Custom speculative methods' configs (or their qualified names), by name.
+-_CUSTOM_CONFIGS: dict[str, "type[SpeculatorConfig] | str"] = {}
++_CUSTOM_CONFIGS: dict[str, "type[SpeculatorConfig] | str"] = {
++    # DMTP runs on the DFlash path (base_method "dflash"), so it is registered
++    # as a custom method rather than a built-in one.
++    "dmtp": _builtin("dmtp.config", "DMTPSpeculatorConfig"),
++}
+ 
+ 
+ def register_speculative_method(

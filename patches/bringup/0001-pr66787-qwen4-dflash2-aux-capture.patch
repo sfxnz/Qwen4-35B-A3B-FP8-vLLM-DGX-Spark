@@ -1,0 +1,317 @@
+# SPDX-License-Identifier: Apache-2.0
+# Adapted from vLLM PR #66787 (mercant1982, Harry-2546, Lucky-Lodhi2004,
+# commit 1f302c195e1e, Apache-2.0), rebased onto vllm/vllm-openai:qwen4-arm64-cu132
+# (0.1.dev26393+gf247de72b). Adds Qwen4Exp auxiliary hidden state capture for
+# DFlash/DFlash2 and admits dflash/dspark in Qwen4ExpForConditionalGenerationConfig.
+# Adds optional QWEN4_DFLASH_AUX_MODE env toggle (default hc_mean matching PR #66787).
+
+--- a/vllm/model_executor/models/config.py	2026-12-04 17:34:28.035399434 +0000
++++ b/vllm/model_executor/models/config.py	2026-12-04 17:35:36.028386460 +0000
+@@ -1631,12 +1631,14 @@
+         spec_config = vllm_config.speculative_config
+         if spec_config is not None and spec_config.method not in {
+             "mtp",
++            "dflash",
++            "dspark",
+             "ngram",
+             "ngram_gpu",
+         }:
+             raise NotImplementedError(
+-                "Qwen4Exp speculative decoding supports only its native MTP "
+-                "checkpoint and linear n-gram proposers"
++                "Qwen4Exp speculative decoding supports native MTP, DFlash, "
++                "DSpark, and linear n-gram proposers"
+             )
+ 
+ 
+--- a/vllm/models/qwen4_exp/nvidia/model.py	2026-12-04 17:34:28.037872428 +0000
++++ b/vllm/models/qwen4_exp/nvidia/model.py	2026-12-04 17:35:36.029165756 +0000
+@@ -2,8 +2,10 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Inference-only Qwen4Exp model."""
+ 
++from bisect import bisect_left
+ from collections.abc import Iterable
+ from itertools import islice
++import os
+ 
+ import torch
+ from torch import nn
+@@ -33,11 +35,13 @@
+     VocabParallelEmbedding,
+ )
+ from vllm.model_executor.models.interfaces import (
++    EagleModelMixin,
+     HasInnerState,
+     IsHybrid,
+     MambaStateShapes,
+     MixtureOfExperts,
+     MultiModalEmbeddings,
++    SupportsEagle3,
+     SupportsHCSP,
+     SupportsLoRA,
+     SupportsMRoPE,
+@@ -71,6 +75,7 @@
+     make_layers,
+     maybe_fuse_shared_experts,
+     maybe_prefix,
++    spec_decode_needs_target_embed,
+ )
+ from vllm.models.common.ops.sequence_parallel import (
+     sp_all_gather,
+@@ -285,6 +290,10 @@
+         self.use_sequence_parallel = (
+             vllm_config.parallel_config.use_sequence_parallel_moe
+         )
++        self.capture_aux_hidden_state = False
++        self._aux_capture_mode = os.environ.get(
++            "QWEN4_DFLASH_AUX_MODE", "hc_mean"
++        ).strip().lower()
+         self.ple: Qwen4ExpPLELayer | None = None
+         ple_layer_ids = config.ple_layer_ids
+         if (self.layer_idx + 1) in ple_layer_ids:
+@@ -364,6 +373,34 @@
+             prefix=maybe_prefix(prefix, "mlp_hyper_connection"),
+         )
+ 
++    def _extract_aux_state(
++        self,
++        hidden_states: torch.Tensor,
++        positions: torch.Tensor,
++        block_input: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        """Extract native-width auxiliary hidden state for EAGLE3/DFlash drafters.
++
++        Default (`hc_mean`, upstream vLLM PR #66787): average the completed
++        multi-stream state over the HC streams. Optional `post_mix` returns the
++        mixed attention input (`block_input`) and `stream0` selects stream 0.
++        """
++        if self._aux_capture_mode == "post_mix" and block_input is not None:
++            state = block_input
++        else:
++            attn_hc = self.attn_hyper_connection
++            streams = hidden_states.unflatten(
++                -1, (attn_hc.hc_count, attn_hc.hidden_size)
++            )
++            if self._aux_capture_mode == "stream0":
++                state = streams[..., 0, :]
++            else:
++                state = streams.mean(dim=-2)
++        if self.use_hc_sequence_parallel:
++            # Positions retain the full token axis for both text and MRoPE inputs.
++            state = sp_all_gather(state)[: positions.shape[-1]]
++        return state
++
+     def forward(
+         self,
+         hidden_states: torch.Tensor,
+@@ -374,10 +411,14 @@
+         input_ids: torch.Tensor | None,
+         query_start_loc: torch.Tensor | None,
+         ngram_context: torch.Tensor | None,
+-    ) -> tuple[torch.Tensor, BlockOutput, torch.Tensor]:
++    ) -> (
++        tuple[torch.Tensor, BlockOutput, torch.Tensor]
++        | tuple[torch.Tensor, BlockOutput, torch.Tensor, torch.Tensor]
++    ):
+         if prev_block_output is None:
+             assert prev_injection is None
+         attn_hc = self.attn_hyper_connection
++        aux_hidden_state = None
+         if self.ple is not None:
+             # PLE adds directly to the multi-stream state, so pending HC state
+             # must be materialized before the addition.
+@@ -386,6 +427,12 @@
+                     hidden_states, prev_block_output, prev_injection
+                 )
+                 prev_block_output = prev_injection = None
++            if (
++                self.capture_aux_hidden_state
++                and self._aux_capture_mode != "post_mix"
++            ):
++                # Capture the previous layer's output, before this layer's PLE.
++                aux_hidden_state = self._extract_aux_state(hidden_states, positions)
+ 
+             if input_ids is None or query_start_loc is None or ngram_context is None:
+                 raise RuntimeError("PLE inputs were not prepared")
+@@ -403,6 +450,10 @@
+             )
+         else:
+             hidden_states, block_input, injection = attn_hc.mix(hidden_states)
++        if self.capture_aux_hidden_state and aux_hidden_state is None:
++            aux_hidden_state = self._extract_aux_state(
++                hidden_states, positions, block_input=block_input
++            )
+ 
+         if self.use_hc_sequence_parallel:
+             # Positions retain the full token axis for both text and MRoPE inputs.
+@@ -437,6 +488,8 @@
+                 mlp_out = (
+                     sp_reduce_scatter(mlp_out) if reduce_output else sp_shard(mlp_out)
+                 )
++        if aux_hidden_state is not None:
++            return hidden_states, mlp_out, injection, aux_hidden_state
+         return hidden_states, mlp_out, injection
+ 
+ 
+@@ -490,7 +543,8 @@
+             moe.experts.update_expert_map()
+ 
+ 
+-class Qwen4ExpModel(nn.Module):
++class Qwen4ExpModel(nn.Module, EagleModelMixin):
++    supports_aux_hidden_states_over_pp = True
+     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
+ 
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+@@ -524,7 +578,9 @@
+         else:
+             self.topk_indices_buffer = None
+         self.embed_tokens: VocabParallelEmbedding | PPMissingLayer
+-        if get_pp_group().is_first_rank:
++        if get_pp_group().is_first_rank or (
++            get_pp_group().is_last_rank and spec_decode_needs_target_embed(vllm_config)
++        ):
+             self.embed_tokens = VocabParallelEmbedding(
+                 self.vocab_size, config.hidden_size
+             )
+@@ -605,6 +661,43 @@
+                     buffer, torch.empty_like(buffer, device=device)
+                 )
+ 
++    def _cache_aux_pp_layout(self) -> None:
++        from vllm.distributed.parallel_state import model_parallel_is_initialized
++
++        if not model_parallel_is_initialized():
++            return
++        pp = get_pp_group()
++        if pp.world_size < 2 or pp.is_first_rank:
++            return
++        self._aux_slot_base_cached = bisect_left(
++            self.aux_hidden_state_layers, self.start_layer
++        )
++
++    def aux_hidden_state_slot_keys(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
++        pp = get_pp_group()
++        if pp.world_size < 2:
++            return (), ()
++        base = self._aux_slot_base_cached
++        end = (
++            base
++            if pp.is_last_rank
++            else bisect_left(self.aux_hidden_state_layers, self.end_layer)
++        )
++        key = self.AUX_HIDDEN_STATE_KEY
++        return (
++            tuple(f"{key}{i}" for i in range(base)),
++            tuple(f"{key}{i}" for i in range(base, end)),
++        )
++
++    def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
++        if any(layer < 0 or layer > self.config.num_hidden_layers for layer in layers):
++            raise ValueError("Qwen4Exp auxiliary layers must be valid layer indices")
++        super()._set_aux_hidden_state_layers(layers)
++        for layer_idx in range(self.start_layer, self.end_layer):
++            self.layers[layer_idx].capture_aux_hidden_state = (
++                layer_idx > 0 and layer_idx in self.aux_hidden_state_layers
++            )
++
+     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+         return self.embed_tokens(input_ids)
+ 
+@@ -632,7 +725,8 @@
+         query_start_loc: torch.Tensor | None = None,
+         ngram_context: torch.Tensor | None = None,
+         deepstack_input_embeds: IntermediateTensors | None = None,
+-    ) -> torch.Tensor | IntermediateTensors:
++    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
++        aux_hidden_states: list[torch.Tensor] = []
+         if get_pp_group().is_first_rank:
+             if inputs_embeds is not None:
+                 hidden_states = inputs_embeds
+@@ -640,6 +734,8 @@
+                 if input_ids is None:
+                     raise ValueError("input_ids or inputs_embeds is required")
+                 hidden_states = self.embed_input_ids(input_ids)
++            if 0 in self.aux_hidden_state_layers:
++                aux_hidden_states.append(hidden_states)
+             if self.use_hc_sequence_parallel:
+                 if (
+                     self.use_sequence_parallel
+@@ -681,7 +777,7 @@
+                     query_start_loc,
+                     ngram_context,
+                 )
+-            hidden_states, block_output, injection = layer(
++            layer_output = layer(
+                 hidden_states=hidden_states,
+                 prev_block_output=block_output,
+                 prev_injection=injection,
+@@ -690,6 +786,11 @@
+                 query_start_loc=query_start_loc,
+                 ngram_context=ngram_context,
+             )
++            if layer_idx > 0 and layer_idx in self.aux_hidden_state_layers:
++                hidden_states, block_output, injection, aux_hidden_state = layer_output
++                aux_hidden_states.append(aux_hidden_state)
++            else:
++                hidden_states, block_output, injection = layer_output
+             if deepstack_input_embeds is not None and layer_idx < len(
+                 deepstack_input_embeds
+             ):
+@@ -723,7 +824,12 @@
+                 hidden_states = last_layer.mlp_hyper_connection.combine(
+                     hidden_states, block_output, injection
+                 )
+-            return IntermediateTensors({"hidden_states": hidden_states})
++            return IntermediateTensors(
++                {
++                    "hidden_states": hidden_states,
++                    **self.pack_local_aux_hidden_states(aux_hidden_states),
++                }
++            )
+ 
+         # The final mixer consumes the last pending combine and returns both
+         # the sampled single stream and the materialized multi-stream state.
+@@ -756,6 +862,15 @@
+             # this tensor is needed by the final mixer regardless).
+             num_tokens = multi_hidden.shape[0]
+             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
++        if self.config.num_hidden_layers in self.aux_hidden_state_layers:
++            final_state = multi_hidden.unflatten(
++                -1, (self.config.hc_count, self.config.hidden_size)
++            ).mean(dim=-2)
++            if self.use_hc_sequence_parallel and self._mtp_hidden_buffer is None:
++                final_state = sp_all_gather(final_state)[:full_num_tokens]
++            aux_hidden_states.append(final_state)
++        if aux_hidden_states:
++            return sample_hidden_states, aux_hidden_states
+         return sample_hidden_states
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+@@ -809,6 +924,7 @@
+     SupportsLoRA,
+     SupportsMRoPE,
+     SupportsPP,
++    SupportsEagle3,
+     Qwen4ExpMixtureOfExperts,
+     IsHybrid,
+     SupportsReplaySSM,
+@@ -883,7 +999,7 @@
+         intermediate_tensors: IntermediateTensors | None = None,
+         inputs_embeds: torch.Tensor | None = None,
+         **kwargs: object,
+-    ) -> torch.Tensor | IntermediateTensors:
++    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+         # Forward kwargs unchanged so the runner's _maybe_add_ngram_kwargs
+         # path (query_start_loc / ngram_context) reaches Qwen4ExpModel.
+         return self.model(
+@@ -1221,7 +1337,7 @@
+         intermediate_tensors: IntermediateTensors | None = None,
+         inputs_embeds: torch.Tensor | None = None,
+         **kwargs: object,
+-    ) -> torch.Tensor | IntermediateTensors:
++    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+         if intermediate_tensors is not None:
+             inputs_embeds = None
+         if inputs_embeds is not None and get_pp_group().is_first_rank:

@@ -1,0 +1,177 @@
+diff --git a/tests/kernels/quantization/test_scaled_mm_kernel_selection.py b/tests/kernels/quantization/test_scaled_mm_kernel_selection.py
+index 688c17cf13a8..fd24d5739174 100644
+--- a/tests/kernels/quantization/test_scaled_mm_kernel_selection.py
++++ b/tests/kernels/quantization/test_scaled_mm_kernel_selection.py
+@@ -653,17 +653,20 @@ def test_register_oot_fp8_block_linear_kernel(platform_mock, default_vllm_config
+     )
+ 
+ 
++@pytest.mark.parametrize("compute_capability", [90, 110])
+ @pytest.mark.parametrize(
+     "possible_kernels", [_POSSIBLE_KERNELS, _POSSIBLE_NVFP4_KERNELS]
+ )
+-def test_humming_priority_only_reorders_humming_and_marlin(possible_kernels):
++def test_humming_priority_only_reorders_humming_and_marlin(
++    possible_kernels, compute_capability
++):
+     """Preferring Humming must not demote Marlin below unrelated kernels."""
+     kernels = possible_kernels[PlatformEnum.CUDA]
+     original = list(kernels)
+ 
+     assert prioritize_humming(kernels, compute_capability=80) == original
+ 
+-    names = [k.__name__ for k in prioritize_humming(kernels, compute_capability=90)]
++    names = [k.__name__ for k in prioritize_humming(kernels, compute_capability)]
+     humming = next(i for i, name in enumerate(names) if "Humming" in name)
+     assert "Marlin" in names[humming + 1]
+     del names[humming]
+diff --git a/tests/v1/e2e/spec_decode/acceptance_rates/dflash/test_dflash.py b/tests/v1/e2e/spec_decode/acceptance_rates/dflash/test_dflash.py
+index f17e90f86f1d..46cf6387ec92 100644
+--- a/tests/v1/e2e/spec_decode/acceptance_rates/dflash/test_dflash.py
++++ b/tests/v1/e2e/spec_decode/acceptance_rates/dflash/test_dflash.py
+@@ -7,9 +7,15 @@
+ 
+ from tests.evals.gsm8k.gsm8k_eval import evaluate_gsm8k_offline
+ from tests.utils import single_gpu_only
++from vllm import SamplingParams
+ from vllm.config import CompilationConfig
++from vllm.platforms import current_platform
+ 
+-from ...utils import compute_acceptance_len
++from ...utils import (
++    assert_request_outputs_match,
++    compute_acceptance_len,
++    get_test_prompts,
++)
+ from ..utils import run_acceptance_length_eval
+ 
+ 
+@@ -188,3 +194,55 @@ def test_dflash_correctness(
+             f"{context}: acceptance_len {acceptance_len:.3f} is below "
+             f"{config.expected_acceptance_len:.3f}; accuracy={accuracy:.3f}"
+         )
++
++
++@single_gpu_only
++def test_dflash2_draft_lm_head_quantization(
++    sampling_config: SamplingParams,
++    vllm_runner,
++):
++    """A quantized draft copy of the shared lm_head only changes drafting:
++    greedy outputs match stock DFlash2 and acceptance stays within 10%."""
++    config = QWEN3_5_4B_DFLASH2
++    prompts = get_test_prompts(mm_enabled=False)
++    results = {}
++    # NVFP4 needs a CUDA W4A16 kernel.
++    quants = (None, "fp8", "nvfp4") if current_platform.is_cuda() else (None, "fp8")
++    for quant in quants:
++        with vllm_runner(
++            config.model,
++            block_size=None,
++            enable_chunked_prefill=None,
++            max_model_len=2048,
++            gpu_memory_utilization=0.8,
++            language_model_only=config.language_model_only,
++            speculative_config={
++                "method": "dflash",
++                "model": config.draft_model,
++                "num_speculative_tokens": config.num_speculative_tokens,
++                "draft_lm_head_quantization": quant,
++                "attention_backend": "FLASHINFER",
++            },
++            attention_config={"backend": "FLASHINFER"},
++            disable_log_stats=False,
++        ) as runner:
++            outputs = runner.llm.chat(
++                prompts,
++                sampling_config,
++                chat_template_kwargs=config.chat_template_kwargs,
++            )
++            results[quant] = (outputs, compute_acceptance_len(runner.llm.get_metrics()))
++
++    ref_outputs, ref_al = results.pop(None)
++    for quant, (outputs, al) in results.items():
++        assert_request_outputs_match(
++            ref_outputs,
++            outputs,
++            # Not bit-exact: a different acceptance length changes the target's
++            # verify batch shapes, which can flip a near-tied greedy token.
++            required_matches=int(0.8 * len(ref_outputs)) + 1,
++            context=f"draft_lm_head_quantization={quant}",
++        )
++        assert al >= 0.9 * ref_al, (
++            f"{quant}: acceptance length {al:.3f} vs {ref_al:.3f}"
++        )
+diff --git a/vllm/model_executor/layers/quantization/utils/humming/priority.py b/vllm/model_executor/layers/quantization/utils/humming/priority.py
+index 4a1452c2a96a..b1eb371c7d01 100644
+--- a/vllm/model_executor/layers/quantization/utils/humming/priority.py
++++ b/vllm/model_executor/layers/quantization/utils/humming/priority.py
+@@ -8,7 +8,7 @@
+ _KernelT = TypeVar("_KernelT", bound=type | Enum)
+ 
+ # Compute capabilities where Humming outranks Marlin.
+-_HUMMING_PREFERRED_CAPABILITIES = frozenset({90})
++_HUMMING_PREFERRED_CAPABILITIES = frozenset({90, 110})
+ 
+ 
+ def prefers_humming(compute_capability: int | None = None) -> bool:
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
+index 87851aef20ea..168e60eebbe9 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
+@@ -6,9 +6,9 @@
+ from vllm.model_executor.model_loader import get_model
+ from vllm.model_executor.model_loader.utils import get_draft_load_config
+ from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
+-    _should_share,
+     get_target_lm_head,
+     maybe_share_target_embed,
++    share_target_lm_head,
+ )
+ 
+ 
+@@ -60,16 +60,11 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
+     maybe_share_target_embed(dflash_model, draft_inner, target_inner)
+ 
+     target_lm_head = get_target_lm_head(target_model, target_language_model)
+-    draft_lm_head = getattr(dflash_model, "lm_head", None)
+-    if (
+-        target_lm_head is not None
+-        and not getattr(dflash_model.config, "has_own_lm_head", False)
+-        and _should_share(
+-            dflash_model, "has_own_lm_head", draft_lm_head, target_lm_head
+-        )
+-    ):
+-        if draft_lm_head is not None:
+-            del dflash_model.lm_head
+-        dflash_model.lm_head = target_lm_head
++    share_target_lm_head(
++        dflash_model,
++        target_lm_head,
++        speculative_config.draft_lm_head_quantization,
++        can_share=not getattr(dflash_model.config, "has_own_lm_head", False),
++    )
+ 
+     return dflash_model
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash2/config.py b/vllm/v1/worker/gpu/spec_decode/dflash2/config.py
+index 595ee4b87b90..46ba703f70b0 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dflash2/config.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash2/config.py
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++from vllm.config import SpeculativeConfig
+ from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
++from vllm.v1.worker.gpu.spec_decode.eagle.config import check_draft_lm_head_quantization
+ 
+ 
+ class DFlash2SpeculatorConfig(DFlashSpeculatorConfig):
+@@ -9,3 +11,8 @@ class DFlash2SpeculatorConfig(DFlashSpeculatorConfig):
+     )
+     # Draft-side watermarking doesn't cover candidate-head drafting yet.
+     supports_watermarking = False
++    supported_options = frozenset({"draft_lm_head_quantization"})
++
++    @classmethod
++    def apply_options(cls, spec: SpeculativeConfig) -> None:
++        check_draft_lm_head_quantization(spec)

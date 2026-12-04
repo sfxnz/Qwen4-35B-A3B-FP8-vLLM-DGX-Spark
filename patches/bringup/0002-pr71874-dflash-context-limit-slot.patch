@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+# Upstream vLLM PR #71874 by askliar (commit c76f021ca565, Apache-2.0):
+# [Spec Decode] DFlash: no KV slot for a query position past the context limit.
+
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py	2026-12-04 17:34:28.040645805 +0000
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py	2026-12-04 17:35:36.041287075 +0000
+@@ -906,7 +906,9 @@
+     ).to(tl.int64)
+     # A null block is never a writable cache slot. This can occur when a
+     # sliding-window block table contains evicted/global padding entries.
+-    q_resident = is_query & (q_block_id != 0)
++    # Neither is a position past the context limit: its clamped block lookup
++    # would land on the slot of an earlier position.
++    q_resident = is_query & (q_block_id != 0) & (query_pos < max_model_len)
+     local_q_slot = cp_local_slot(
+         query_pos,
+         q_block_id,

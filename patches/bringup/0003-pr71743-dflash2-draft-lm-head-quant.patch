@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: Apache-2.0
+# Upstream vLLM PR #71743 by yeh-sudo (commit 663f7aae7250, Apache-2.0):
+# [Spec Decode] Quantized draft lm_head for DFlash2 (opt-in; no-op when unset).
+
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py	2026-12-04 17:34:28.043347055 +0000
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py	2026-12-04 17:35:36.047140487 +0000
+@@ -6,9 +6,9 @@
+ from vllm.model_executor.model_loader import get_model
+ from vllm.model_executor.model_loader.utils import get_draft_load_config
+ from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
+-    _should_share,
+     get_target_lm_head,
+     maybe_share_target_embed,
++    share_target_lm_head,
+ )
+ 
+ 
+@@ -60,16 +60,11 @@
+     maybe_share_target_embed(dflash_model, draft_inner, target_inner)
+ 
+     target_lm_head = get_target_lm_head(target_model, target_language_model)
+-    draft_lm_head = getattr(dflash_model, "lm_head", None)
+-    if (
+-        target_lm_head is not None
+-        and not getattr(dflash_model.config, "has_own_lm_head", False)
+-        and _should_share(
+-            dflash_model, "has_own_lm_head", draft_lm_head, target_lm_head
+-        )
+-    ):
+-        if draft_lm_head is not None:
+-            del dflash_model.lm_head
+-        dflash_model.lm_head = target_lm_head
++    share_target_lm_head(
++        dflash_model,
++        target_lm_head,
++        speculative_config.draft_lm_head_quantization,
++        can_share=not getattr(dflash_model.config, "has_own_lm_head", False),
++    )
+ 
+     return dflash_model
+--- a/vllm/v1/worker/gpu/spec_decode/dflash2/config.py	2026-12-04 17:34:28.047076257 +0000
++++ b/vllm/v1/worker/gpu/spec_decode/dflash2/config.py	2026-12-04 17:35:36.047265287 +0000
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++from vllm.config import SpeculativeConfig
+ from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
++from vllm.v1.worker.gpu.spec_decode.eagle.config import check_draft_lm_head_quantization
+ 
+ 
+ class DFlash2SpeculatorConfig(DFlashSpeculatorConfig):
+@@ -9,3 +11,8 @@
+     )
+     # Draft-side watermarking doesn't cover candidate-head drafting yet.
+     supports_watermarking = False
++    supported_options = frozenset({"draft_lm_head_quantization"})
++
++    @classmethod
++    def apply_options(cls, spec: SpeculativeConfig) -> None:
++        check_draft_lm_head_quantization(spec)
