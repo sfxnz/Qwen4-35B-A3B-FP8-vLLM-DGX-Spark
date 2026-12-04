@@ -329,7 +329,11 @@ def _apply_t21_hybrid_dense(model, groups: list[str]) -> None:
     import time
     import torch
     import hybrid_fp8_dense as t21
-    from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+    from vllm.model_executor.layers.linear import (
+        LinearBase,
+        LinearMethodBase,
+        UnquantizedLinearMethod,
+    )
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         ParallelLMHead,
         UnquantizedEmbeddingMethod,
@@ -342,14 +346,15 @@ def _apply_t21_hybrid_dense(model, groups: list[str]) -> None:
     small_m_max = int(os.environ.get("QWEN4_T21_SMALL_M_MAX", "4") or "4")
     prefill_min_m = int(os.environ.get("QWEN4_T21_PREFILL_MIN_M", "128") or "128")
     lm_head_max_m = int(os.environ.get("QWEN4_T21_LM_HEAD_W8A16_MAX_M", "4") or "4")
-    buckets_raw = os.environ.get(
-        "QWEN4_T21_PREWARM_BUCKETS", "128,256,512,1024,2048,4096,8192"
-    )
+    buckets_raw = os.environ.get("QWEN4_T21_PREWARM_BUCKETS", "4096,8192")
     prewarm_buckets = tuple(
         int(x.strip()) for x in buckets_raw.split(",") if x.strip()
     )
 
-    class _T21Mxfp8LinearMethod(UnquantizedLinearMethod):
+    class _T21Mxfp8LinearMethod(LinearMethodBase):
+        def create_weights(self, *args, **kwargs):
+            raise NotImplementedError("Post-load T2-1 hybrid MXFP8 method")
+
         def apply(self, layer, x, bias=None):
             return torch.ops.vllm.qwen4_t21_mxfp8_linear(
                 x,
