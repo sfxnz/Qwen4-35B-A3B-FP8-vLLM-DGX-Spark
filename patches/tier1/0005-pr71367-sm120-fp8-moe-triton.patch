@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: Apache-2.0
+# Upstream vLLM PR #71367 by positive666 (commit d0da5f848a81ef89343da08228084bdb5e0520b6, Apache-2.0):
+# [Perf][MoE] Prefer Triton for block-FP8 experts on SM120 family.
+
+--- a/vllm/model_executor/layers/fused_moe/oracle/fp8.py	2026-12-04 19:27:30.388456134 +0000
++++ b/vllm/model_executor/layers/fused_moe/oracle/fp8.py	2026-12-04 19:27:30.577580779 +0000
+@@ -135,14 +135,24 @@
+     ):
+         _move_to_front(_AVAILABLE_BACKENDS, Fp8MoeBackend.FLASHINFER_TRTLLM)
+ 
+-    # On Hopper for Block Fp8, prefer Triton for TP and FI CUTLASS for EP.
++    # On Hopper and the SM120 family (RTX PRO 6000 / DGX Spark) for Block
++    # Fp8, prefer Triton: on SM120 DeepGEMM only runs after converting the
++    # scales to E8M0 (its MXFP8-shaped grouped GEMM) and decodes slower than
++    # Triton even with Triton's default config; FI CUTLASS supports EP
++    # deployments but has no 128x128 block-weight kernel on SM120 family.
+     if (
+         current_platform.is_cuda()
+-        and current_platform.is_device_capability(90)
++        and (
++            current_platform.is_device_capability(90)
++            or current_platform.is_device_capability_family(120)
++        )
+         and activation_key == kFp8Dynamic128Sym
+         and weight_key == kFp8Static128BlockSym
+     ):
+-        if moe_config.moe_parallel_config.ep_size > 1:
++        if (
++            moe_config.moe_parallel_config.ep_size > 1
++            and current_platform.is_device_capability(90)
++        ):
+             _move_to_front(_AVAILABLE_BACKENDS, Fp8MoeBackend.FLASHINFER_CUTLASS)
+         else:
+             _move_to_front(_AVAILABLE_BACKENDS, Fp8MoeBackend.TRITON)

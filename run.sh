@@ -40,9 +40,25 @@ ENABLE_REASONING="${ENABLE_REASONING:-1}"
 QUANTIZATION_CONFIG="${QUANTIZATION_CONFIG:-}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-}"
+MAMBA_SSM_CACHE_DTYPE="${MAMBA_SSM_CACHE_DTYPE:-}"
 COMPILATION_CONFIG="${COMPILATION_CONFIG:-}"
 EXTRA_VLLM_ARGS="${EXTRA_VLLM_ARGS:-}"
 EXTRA_DOCKER_ENV="${EXTRA_DOCKER_ENV:-}"
+
+# Opt-in Tier 1 / Tier 2 runtime hooks (all default OFF for clean A/B control)
+QWEN4_PLE_AIO="${QWEN4_PLE_AIO:-0}"
+QWEN4_PLE_AIO_THREADS="${QWEN4_PLE_AIO_THREADS:-4}"
+QWEN4_PLE_AIO_QD="${QWEN4_PLE_AIO_QD:-64}"
+QWEN4_ODIRECT_LOAD="${QWEN4_ODIRECT_LOAD:-0}"
+QWEN4_T22_PREFILL_MOE="${QWEN4_T22_PREFILL_MOE:-0}"
+QWEN4_T22_MIN_M="${QWEN4_T22_MIN_M:-128}"
+QWEN4_T22_BM_MODE="${QWEN4_T22_BM_MODE:-0}"
+QWEN4_T21_HYBRID_DENSE="${QWEN4_T21_HYBRID_DENSE:-}"
+QWEN4_T21_SMALL_M_MAX="${QWEN4_T21_SMALL_M_MAX:-4}"
+QWEN4_T21_PREFILL_MIN_M="${QWEN4_T21_PREFILL_MIN_M:-128}"
+QWEN4_T21_LM_HEAD_W8A16_MAX_M="${QWEN4_T21_LM_HEAD_W8A16_MAX_M:-4}"
+QWEN4_T21_PREWARM_BUCKETS="${QWEN4_T21_PREWARM_BUCKETS:-128,256,512,1024,2048,4096,8192}"
+
 READY_TIMEOUT_S="${READY_TIMEOUT_S:-1800}"
 WAIT_READY="${WAIT_READY:-1}"
 WARMUP="${WARMUP:-0}"
@@ -66,6 +82,7 @@ mkdir -p \
   "$JIT_ROOT/inductor" \
   "$JIT_ROOT/cuda" \
   "$JIT_ROOT/deepgemm" \
+  "$JIT_ROOT/torch_extensions" \
   "$SCRIPT_DIR/.run-state"
 
 # Build vllm serve command args
@@ -122,6 +139,10 @@ fi
 
 if [ -n "$MAX_NUM_BATCHED_TOKENS" ]; then
   VLLM_ARGS+=(--max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS")
+fi
+
+if [ -n "$MAMBA_SSM_CACHE_DTYPE" ]; then
+  VLLM_ARGS+=(--mamba-ssm-cache-dtype "$MAMBA_SSM_CACHE_DTYPE")
 fi
 
 if [ -n "$COMPILATION_CONFIG" ]; then
@@ -197,7 +218,20 @@ DOCKER_ENV_ARGS=(
   -e "TORCHINDUCTOR_CACHE_DIR=/cache/jit/inductor"
   -e "CUDA_CACHE_PATH=/cache/jit/cuda"
   -e "DG_JIT_CACHE_DIR=/cache/jit/deepgemm"
+  -e "TORCH_EXTENSIONS_DIR=/cache/jit/torch_extensions"
   -e "QWEN4_DFLASH_AUX_MODE=${QWEN4_DFLASH_AUX_MODE}"
+  -e "QWEN4_PLE_AIO=${QWEN4_PLE_AIO}"
+  -e "QWEN4_PLE_AIO_THREADS=${QWEN4_PLE_AIO_THREADS}"
+  -e "QWEN4_PLE_AIO_QD=${QWEN4_PLE_AIO_QD}"
+  -e "QWEN4_ODIRECT_LOAD=${QWEN4_ODIRECT_LOAD}"
+  -e "QWEN4_T22_PREFILL_MOE=${QWEN4_T22_PREFILL_MOE}"
+  -e "QWEN4_T22_MIN_M=${QWEN4_T22_MIN_M}"
+  -e "QWEN4_T22_BM_MODE=${QWEN4_T22_BM_MODE}"
+  -e "QWEN4_T21_HYBRID_DENSE=${QWEN4_T21_HYBRID_DENSE}"
+  -e "QWEN4_T21_SMALL_M_MAX=${QWEN4_T21_SMALL_M_MAX}"
+  -e "QWEN4_T21_PREFILL_MIN_M=${QWEN4_T21_PREFILL_MIN_M}"
+  -e "QWEN4_T21_LM_HEAD_W8A16_MAX_M=${QWEN4_T21_LM_HEAD_W8A16_MAX_M}"
+  -e "QWEN4_T21_PREWARM_BUCKETS=${QWEN4_T21_PREWARM_BUCKETS}"
 )
 
 if [ "$OFFLINE_HF" = "1" ]; then
@@ -300,7 +334,17 @@ cat > "$SCRIPT_DIR/.run-state/last_launch.json" <<EOF
   "indexer_kv_dtype": "$INDEXER_KV_DTYPE",
   "gpu_mem_util": $GPU_MEM_UTIL,
   "moe_backend": "$MOE_BACKEND",
+  "max_num_batched_tokens": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$MAX_NUM_BATCHED_TOKENS"),
+  "draft_lm_head_quant": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$DRAFT_LM_HEAD_QUANT"),
+  "draft_quant": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$DRAFT_QUANT"),
+  "spec_tokens_per_batch": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$SPEC_TOKENS_PER_BATCH_JSON"),
+  "mamba_ssm_cache_dtype": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$MAMBA_SSM_CACHE_DTYPE"),
+  "compilation_config": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$COMPILATION_CONFIG"),
   "engram_config": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$ENGRAM_CONFIG"),
+  "ple_aio": "$QWEN4_PLE_AIO",
+  "odirect_load": "$QWEN4_ODIRECT_LOAD",
+  "t22_prefill_moe": "$QWEN4_T22_PREFILL_MOE",
+  "t21_hybrid_dense": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$QWEN4_T21_HYBRID_DENSE"),
   "ready_s": $READY_S,
   "first_token_s": $FIRST_TOK_S,
   "mem_avail_pre_gib": $(python3 -c "print(round($MEM_AVAIL_PRE_KB / 1048576, 3))"),

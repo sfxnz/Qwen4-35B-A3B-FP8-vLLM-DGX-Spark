@@ -73,8 +73,18 @@
       "author": "positive666",
       "head_sha": "d0da5f848a81ef89343da08228084bdb5e0520b6",
       "license": "Apache-2.0",
-      "status_in_base_image": "missing (testable via --moe-backend triton; patch staged for Tier 1)",
+      "status_in_base_image": "missing",
+      "applied_patch": "patches/tier1/0005-pr71367-sm120-fp8-moe-triton.patch",
       "local_diff": "patches/upstream/pr_71367.diff"
+    },
+    {
+      "pr": 66791,
+      "title": "Qwen4Exp SM121 2048-width skinny GEMM plans and HC up-gate-mix SM120/121 guard (with #71906)",
+      "url": "https://github.com/vllm-project/vllm/pull/66791",
+      "author": "vLLM contributors / sfxnz adaptation",
+      "license": "Apache-2.0",
+      "status_in_base_image": "partial (2560-width only, sm90-only guard)",
+      "applied_patch": "patches/tier1/0006-sm121-2048-skinny-gemm-and-hc-up-gate-mix.patch"
     },
     {
       "pr": 71185,

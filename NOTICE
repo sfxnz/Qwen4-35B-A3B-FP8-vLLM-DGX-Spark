@@ -49,13 +49,27 @@ Upstream Components and Attributions
      by positive666
      URL: https://github.com/vllm-project/vllm/pull/71367
      Pinned SHA: d0da5f848a81ef89343da08228084bdb5e0520b6
-     Staged in: patches/upstream/pr_71367.diff
+     Applied in: patches/tier1/0005-pr71367-sm120-fp8-moe-triton.patch
+   - PR #66791 and PR #71906 (Qwen4Exp SM121 skinny GEMM and HC Triton fusion)
+     URL: https://github.com/vllm-project/vllm/pull/66791
+     URL: https://github.com/vllm-project/vllm/pull/71906
+     License: Apache-2.0
+     Adapted in: patches/tier1/0006-sm121-2048-skinny-gemm-and-hc-up-gate-mix.patch
    - PR #71760 ([Recipe] Qwen4-35B-A3B: add DGX Spark (GB10))
      by kihan-lee
      URL: https://github.com/vllm-project/vllm/pull/71760
      Inspiration for GB10 FP8 KV cache and ready timeout defaults.
 
-4. Speculative Drafters (License Status Noted Explicitly):
+4. MIT-Licensed Recipe Infrastructure and Kernels Adapted or Authored:
+   - sfxnz/DeepSeek-V4.1-Flash-1017-EXL3-2.7bpw-vLLM-2x-DGX-Spark (MIT License)
+     Pinned Commit: 98341aa4
+     Adapted in: patches/tier1/qwen4_odirect_loader.py (from docker/patch/odirect_loader.py)
+     and kernels/hybrid_fp8_dense.py (M-bucketing and F8_128x4 scale swizzle from
+     prefill_mxfp8_cudnn.py) and kernels/ple_aio_native.c (O_DIRECT Linux AIO pattern
+     from engram_native.c).
+   - FlashInfer (Apache-2.0, flashinfer-ai/flashinfer): mm_mxfp8 / mxfp8_quantize.
+
+5. Speculative Drafters (License Status Noted Explicitly):
    - Piggy12/Qwen4-35B-A3B-dmtp (Apache-2.0)
      URL: https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp
      Pinned Revision: dfa64aaed366e4e7082ab7959e0b1bd47c29d3fe
@@ -68,7 +82,7 @@ Upstream Components and Attributions
      checkpoint unless RadixArk declares a compatible license or the user
      explicitly approves.
 
-5. Inspirations and Prior Art:
+6. Inspirations and Prior Art:
    - vLLM Issue #56088 by seanphan (PixelML/deepspec-qwen38-flash-next) for
      documenting Qwen4Exp DFlash blockers on DGX Spark.
    - sgl-project/sglang (Apache-2.0) and Sylvan820/sglang-dmtp (Apache-2.0)
