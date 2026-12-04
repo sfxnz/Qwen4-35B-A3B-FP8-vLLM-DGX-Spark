@@ -20,6 +20,8 @@ DRAFT_MODEL="${DRAFT_MODEL:-RadixArk/Qwen4-35B-A3B-Dflash2}"
 NUM_SPEC_TOKENS="${NUM_SPEC_TOKENS:-7}"
 DRAFT_KV_DTYPE="${DRAFT_KV_DTYPE:-bfloat16}"
 DRAFT_LM_HEAD_QUANT="${DRAFT_LM_HEAD_QUANT:-}"
+DRAFT_QUANT="${DRAFT_QUANT:-}"
+SPEC_TOKENS_PER_BATCH_JSON="${SPEC_TOKENS_PER_BATCH_JSON:-}"
 DRAFT_ATTN_BACKEND="${DRAFT_ATTN_BACKEND:-}"
 QWEN4_DFLASH_AUX_MODE="${QWEN4_DFLASH_AUX_MODE:-post_mix}"
 
@@ -127,9 +129,9 @@ if [ -n "$COMPILATION_CONFIG" ]; then
 fi
 
 if [ "$SPEC_MODE" = "dflash2" ]; then
-  SPEC_JSON="$(python3 - "$DRAFT_MODEL" "$NUM_SPEC_TOKENS" "$DRAFT_KV_DTYPE" "$DRAFT_LM_HEAD_QUANT" "$DRAFT_ATTN_BACKEND" <<'PY'
+  SPEC_JSON="$(python3 - "$DRAFT_MODEL" "$NUM_SPEC_TOKENS" "$DRAFT_KV_DTYPE" "$DRAFT_LM_HEAD_QUANT" "$DRAFT_QUANT" "$SPEC_TOKENS_PER_BATCH_JSON" "$DRAFT_ATTN_BACKEND" <<'PY'
 import json, sys
-model, nspec, kv_dt, lm_q, attn_be = sys.argv[1:6]
+model, nspec, kv_dt, lm_q, d_q, batch_sched, attn_be = sys.argv[1:8]
 d = {
     "method": "dflash",
     "model": model,
@@ -139,6 +141,10 @@ if kv_dt:
     d["kv_cache_dtype"] = kv_dt
 if lm_q:
     d["draft_lm_head_quantization"] = lm_q
+if d_q:
+    d["quantization"] = d_q
+if batch_sched:
+    d["num_speculative_tokens_per_batch_size"] = json.loads(batch_sched)
 if attn_be:
     d["attention_backend"] = attn_be
 print(json.dumps(d))
