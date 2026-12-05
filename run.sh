@@ -69,16 +69,23 @@ QWEN4_T21_PREWARM_BUCKETS="${QWEN4_T21_PREWARM_BUCKETS:-4096,8192}"
 READY_TIMEOUT_S="${READY_TIMEOUT_S:-1800}"
 WAIT_READY="${WAIT_READY:-1}"
 WARMUP="${WARMUP:-0}"
-OFFLINE_HF="${OFFLINE_HF:-1}"
+OFFLINE_HF="${OFFLINE_HF:-0}"
+AUTO_BUILD="${AUTO_BUILD:-1}"
 
 # Stop any prior instance of this container gracefully
 CONTAINER_NAME="$CONTAINER_NAME" PORT="$PORT" "$SCRIPT_DIR/stop.sh"
 
-# Resolve 12-char Docker image ID for persistent JIT caches
-IMAGE_ID="$(docker image inspect -f '{{.Id}}' "$IMAGE" | sed 's/^sha256://' | cut -c1-12)"
+# Resolve 12-char Docker image ID for persistent JIT caches (auto-build on first run)
+IMAGE_ID="$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null | sed 's/^sha256://' | cut -c1-12 || true)"
 if [ -z "$IMAGE_ID" ]; then
-  echo "[run.sh] ERROR: Docker image '$IMAGE' not found locally." >&2
-  exit 1
+  if [ "$AUTO_BUILD" = "1" ]; then
+    echo "[run.sh] Docker image '$IMAGE' not found locally; building from $SCRIPT_DIR ..."
+    docker build -t "$IMAGE" "$SCRIPT_DIR"
+    IMAGE_ID="$(docker image inspect -f '{{.Id}}' "$IMAGE" | sed 's/^sha256://' | cut -c1-12)"
+  else
+    echo "[run.sh] ERROR: Docker image '$IMAGE' not found locally (run: docker build -t $IMAGE .)" >&2
+    exit 1
+  fi
 fi
 
 JIT_ROOT="${JIT_ROOT:-$HOME/.cache/qwen4-vllm-jit/${IMAGE_ID}}"
@@ -263,6 +270,10 @@ DOCKER_ENV_ARGS=(
 
 if [ "$OFFLINE_HF" = "1" ]; then
   DOCKER_ENV_ARGS+=(-e "HF_HUB_OFFLINE=1" -e "TRANSFORMERS_OFFLINE=1")
+fi
+
+if [ -n "${HF_TOKEN:-}" ]; then
+  DOCKER_ENV_ARGS+=(-e "HF_TOKEN=${HF_TOKEN}")
 fi
 
 if [ -n "$EXTRA_DOCKER_ENV" ]; then

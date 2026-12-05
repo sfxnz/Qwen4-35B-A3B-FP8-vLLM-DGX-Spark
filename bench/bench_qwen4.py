@@ -557,7 +557,7 @@ def main():
     ap.add_argument("--think-max-tokens", type=int, default=768)
     ap.add_argument("--concurrency", default="4,8,16")
     ap.add_argument("--prefill", default="4096,16384,65536")
-    ap.add_argument("--ledger", default="/home/sfxnz/projects/ai-lab/recipe-home/runs/qwen4-35b-a3b-fp8-vllm-1x-spark/ledger.jsonl")
+    ap.add_argument("--ledger", default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".run-state/ledger.jsonl"))
     ap.add_argument("--launch-state", default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".run-state/last_launch.json"))
     ap.add_argument("--notes", default="")
     args = ap.parse_args()

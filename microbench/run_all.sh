@@ -5,14 +5,13 @@
 #   IMAGE=vllm/vllm-openai:qwen4-arm64-cu132 ./run_all.sh [f1 f2 f3 f4 f5]
 #
 # Saves JSON + Markdown reports under:
-#   /home/sfxnz/projects/ai-lab/recipe-home/runs/qwen4-35b-a3b-fp8-vllm-1x-spark/profiles/microbench/
+#   ${OUT_HOST} (defaults to .run-state/microbench/ inside the repo)
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-RECIPE_HOME="/home/sfxnz/projects/ai-lab/recipe-home"
-WORKSPACE_HOST="${RECIPE_HOME}/workspaces/qwen4-35b-a3b-fp8-vllm-1x-spark"
-OUT_HOST="${RECIPE_HOME}/runs/qwen4-35b-a3b-fp8-vllm-1x-spark/profiles/microbench"
+WORKSPACE_HOST="$(cd "${SCRIPT_DIR}/.." && pwd)"
+OUT_HOST="${OUT_HOST:-${WORKSPACE_HOST}/.run-state/microbench}"
 LOCK_FILE="/tmp/inference-hillclimb.lock"
 IMAGE="${IMAGE:-vllm/vllm-openai:qwen4-arm64-cu132}"
 HF_CACHE="${HF_CACHE:-$HOME/.cache/huggingface}"
