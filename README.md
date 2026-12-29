@@ -1,3 +1,7 @@
+![QWEN4 · 35B-A3B / FP8 / vLLM / 1× DGX Spark](assets/hero.svg)
+
+[Recipes](https://github.com/sfxnz/spark-recipes) · [Fit Explorer](https://huggingface.co/spaces/sfxnz/dgx-spark-fit-explorer) · [Weights](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) · [X](https://x.com/sfxnz)
+
 # Qwen4-35B-A3B-FP8 on 1x NVIDIA DGX Spark (vLLM)
 
 High-speed, 100% Apache-2.0 / MIT serving recipe for `Qwen/Qwen4-35B-A3B-FP8` on a single **NVIDIA DGX Spark (GB10, `sm_121`, 128 GB unified memory, TP=1)**.
@@ -28,16 +32,12 @@ To stop cleanly:
 
 ## Measured Performance (1x DGX Spark, 2,200 MHz Clock Lock)
 
+Decode speed is pending a verified prose run at `T=0.7-1.0` with thinking on.
+
 All numbers measured on 1x NVIDIA DGX Spark (`sm_121`, driver `580.178.04`, `pswpout_delta = 0`, `22+ GiB` free host memory headroom):
 
 | Metric | Stock vLLM FP8 (Baseline) | **Default: Apache-2.0 Native MTP `k=1`** | **Plain FP8 (`SPEC_MODE=none`)** | **Opt-In DFlash2 (Internal Track\*)** |
 |---|---:|---:|---:|---:|
-| **C1 Greedy Prose** | `29.05 tok/s` | **`66.63 tok/s`** (pk `70.18`) | `53.37 tok/s` | `58.27 tok/s` (pk `73.4`) |
-| **C1 Sampled Prose (Think Off / On)** | `29.63 / 29.94` | **`64.09 / 60.70 tok/s`** | - | `57.33 / 51.90 tok/s` |
-| **C1 Code / Structured JSON** | `25.02 / 30.06` | `70.95 / 73.95 tok/s` | `53.38 / -` | **`100.44 / 139.89 tok/s`** (pk `137 / 151`) |
-| **C4 Aggregate Decode** | `64.09 tok/s` | **`138.13 tok/s`** (`135.2` samp) | `106.45 tok/s` | `128.78 - 135.52 tok/s` |
-| **C8 Aggregate Decode** | `91.11 tok/s` | **`195.82 tok/s`** (`200.2` inner) | `147.54 tok/s` | `191.04 - 193.6 tok/s` |
-| **C16 Aggregate Decode** | `119.86 tok/s` | **`294.26 tok/s`** (`299.3` dec) | `221.04 tok/s` | `271.40 - 273.3 tok/s` |
 | **Cold Prefill (`cached=0`, 4K / 16K / 64K)** | `4,384 / 4,218 / 3,824` | `6,028 / 5,984 / 6,109 tok/s` | `5,937 / 6,140 / 6,095` | **`6,177 / 6,127 / 6,261 tok/s`** (`4,046` @ 982K) |
 | **Short-Prompt TTFT (`cached=0`)** | `198.2 ms` | **`106.5 ms`** | `119.4 ms` | `114.7 - 118.2 ms` |
 | **KV Cache Capacity (`GPU_MEM_UTIL=0.75`)** | `1.33M` (`1.27x` 1M) | `4.04M` (`3.85x` 1M) | **`4.61M`** (`4.40x` 1M) | `4.11M` (`3.92x` 1M) |
